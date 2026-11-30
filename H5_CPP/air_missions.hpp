@@ -6,6 +6,11 @@
 
 namespace hoi5 {
 
+inline constexpr std::array<std::pair<std::string_view,std::string_view>,9> airTargetCategories{{
+    {"enemy_units","Войска"},{"supply_infrastructure","Снабжение"},{"infrastructure","Инфраструктура"},
+    {"civilian_infrastructure","Гражданская"},{"industry","Заводы"},{"bases","Базы"},
+    {"airbases","Аэродромы"},{"air_defense","ПВО / РЛС"},{"missile_launcher","Ракетные комплексы"}}};
+
 struct InboundInterceptor {
     int owner,count;
     double chance,remaining;
@@ -153,7 +158,7 @@ inline std::vector<Building> airImpactPreferences(const AirSalvo& salvo,
 }
 
 inline int airHexDistance(int a,int b,int size) {
-    const int dq = a%size-b%size, dr = a/size-b/size;
+    const int dq = a%size-(a/size)/2-(b%size-(b/size)/2), dr = a/size-b/size;
     return std::max({std::abs(dq),std::abs(dr),std::abs(dq+dr)});
 }
 
@@ -180,13 +185,14 @@ inline std::optional<double> airMissionLaunchDistance(double targetDistance,cons
 }
 
 inline int airTileBetween(int a,int b,int size,double progress,int fallback = -1) {
-    const double q = std::lerp(double(a%size),double(b%size),progress);
+    const double q = std::lerp(double(a%size-(a/size)/2),double(b%size-(b/size)/2),progress);
     const double r = std::lerp(double(a/size),double(b/size),progress);
     const double s = -q-r;
     int rq = int(std::nearbyint(q)), rr = int(std::nearbyint(r)), rs = int(std::nearbyint(s));
     const double dq = std::abs(rq-q), dr = std::abs(rr-r), ds = std::abs(rs-s);
     if (dq > dr && dq > ds) rq = -rr-rs;
     else if (dr > ds) rr = -rq-rs;
+    rq += rr/2; // Axial cube coordinates back to the map's odd-row offset columns.
     if (rq < 0 || rq >= size || rr < 0 || rr >= size) return fallback < 0 ? b : fallback;
     return rr*size+rq;
 }

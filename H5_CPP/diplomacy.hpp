@@ -167,11 +167,19 @@ struct CountryPolitics {
         const auto met = factionDemands(war,budget);
         for (int faction = 0; faction < int(met.size()); ++faction) {
             const double wartime = war ? (faction == 0 ? .05 : faction < 3 ? -.08 : 0.) : 0.;
-            const double target = std::clamp(.7+1.5*(groups[7+faction]-.61)+wartime+(met[faction] ? .08 : -.35)-.35*hardship(war)-.20*unrest,0.,1.);
+            // An unmet political preference is discontent, not a permanent crisis:
+            // a supplied, solvent country must remain above the radicalization threshold.
+            const double target = std::clamp(.7+1.5*(groups[7+faction]-.61)+wartime+(met[faction] ? .08 : -.20)-.35*hardship(war)-.20*unrest,0.,1.);
             auto& patience = factionPatience[faction];
             patience = std::clamp(patience+(target-patience)/90.,0.,1.);
             auto& radical = factionRadicalization[faction];
-            radical = std::clamp(radical+std::max(0.,.4-patience)*.005-std::max(0.,patience-.55)*.001,0.,1.);
+            // Mild enduring discontent must not integrate into 100% extremism.
+            // Keep crisis escalation speed, but bound its destination by severity.
+            const double ceiling = std::clamp((.4-patience)/.30,0.,1.);
+            const double increase = std::min(std::max(0.,ceiling-radical),std::max(0.,.4-patience)*.005);
+            const double recovery = std::max(std::max(0.,patience-.4)*.002,
+                std::max(0.,radical-ceiling)*.001);
+            radical = std::clamp(radical+increase-recovery,0.,1.);
         }
     }
 };

@@ -18,6 +18,9 @@ class NewsPanel {
     bool archive{};
     std::deque<int> pending;
     std::vector<const NewsItem*> items;
+    News::ViewStamp cachedNews{};
+    int cachedObserver = -1;
+    std::size_t visibilityRefreshes{};
     sf::FloatRect tickerRect, archiveRect, popupRect;
     std::vector<sf::String> bodyLines;
     const Diplomacy* politics = nullptr;
@@ -134,8 +137,9 @@ private:
     }
 
     const NewsItem* find(int id) const {
-        const auto it = std::ranges::find_if(items,[&](auto item) { return item->id == id; });
-        return it == items.end() ? nullptr : *it;
+        const auto it = std::lower_bound(items.begin(),items.end(),id,
+            [](const NewsItem* item,int wanted) { return item->id > wanted; });
+        return it == items.end() || (*it)->id != id ? nullptr : *it;
     }
 
     int popupRows() const { return std::max(1,int((popupRect.size.y-128)/25)); }
@@ -154,6 +158,7 @@ public:
     sf::FloatRect tickerBounds() const { return tickerRect; }
     sf::FloatRect popupBounds() const { return popupRect; }
     const NewsItem* activeItem() const { return find(popup); }
+    std::size_t visibilityRefreshCount() const { return visibilityRefreshes; }
 
     bool openItem(int id) {
         if (!find(id)) return false;
@@ -166,7 +171,13 @@ public:
 
     void update(const News& news,float dt,sf::Vector2f size,float left,float minimumBottom = 0.f,
                 float rightInset = 0.f,float popupBottom = 0.f) {
-        items = news.visible(observer);
+        const auto stamp = news.viewStamp();
+        if (cachedObserver != observer || cachedNews != stamp) {
+            items = news.visible(observer);
+            cachedNews = stamp;
+            cachedObserver = observer;
+            ++visibilityRefreshes;
+        }
         const float margin = size.x >= 1100 ? 310 : 74;
         float width = std::min(560.f,size.x-left-margin);
         float bottom = 16;
@@ -189,7 +200,9 @@ public:
                 return find(id)->priority == NewsPriority::important;
             }));
             if (const auto* current = activeItem(); current && current->priority == NewsPriority::important) ++yellow;
-            for (auto it = items.rbegin(); it != items.rend(); ++it) {
+            const auto old = std::lower_bound(items.begin(),items.end(),seen,
+                [](const NewsItem* item,int previous) { return item->id > previous; });
+            for (auto it = std::make_reverse_iterator(old); it != items.rend(); ++it) {
                 const auto& item = **it;
                 if (item.id <= seen || !item.automaticPopup(observer)) continue;
                 if (item.priority == NewsPriority::critical) {

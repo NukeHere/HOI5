@@ -7,7 +7,7 @@
 #endif
 // Full world snapshots. Snapshots are little-endian IEEE754, with a checksum before deserialization.
 namespace hoi5::save {
-inline constexpr unsigned formatVersion=2;
+inline constexpr unsigned formatVersion=7;
 struct Info {std::filesystem::path path;std::string version,country;unsigned format{},seed{};int hours{};std::uint64_t length{},checksum{};std::string error;};
 inline std::uint64_t hash(std::string_view bytes) {std::uint64_t result=14695981039346656037ull;for(unsigned char c:bytes){result^=c;result*=1099511628211ull;}return result;}
 inline Info header(std::istream& in,const std::filesystem::path& path) {
@@ -16,6 +16,8 @@ inline Info header(std::istream& in,const std::filesystem::path& path) {
  in.ignore(std::numeric_limits<std::streamsize>::max(),'\n');if(info.length>512*1024*1024)throw std::runtime_error("Save exceeds size limit");return info;
 }
 inline void writeGame(const std::filesystem::path& path,World& world,SimulationClock& clock,bool overwrite=false) {
+ world.ensureDemographics();
+ if(world.demographicEconomyDirty)world.rebuildEconomy();
  std::stringstream payload(std::ios::in|std::ios::out|std::ios::binary);Archive archive(payload,false);archive(world,clock);auto bytes=payload.str();
  std::filesystem::create_directories(path.parent_path());auto temporary=path;temporary+=".tmp";
  try {
@@ -33,18 +35,76 @@ inline void writeGame(const std::filesystem::path& path,World& world,SimulationC
 }
 inline World readGame(const std::filesystem::path& path,SimulationClock& clock) {
  std::ifstream input(path,std::ios::binary);auto info=header(input,path);
- if(info.format!=1 && info.format!=formatVersion)throw std::runtime_error("Unsupported save format");
+ if(info.format<1 || info.format>formatVersion)throw std::runtime_error("Unsupported save format");
  std::string bytes(info.length,'\0');input.read(bytes.data(),bytes.size());
  if(!input || input.peek()!=std::char_traits<char>::eof() || hash(bytes)!=info.checksum)throw std::runtime_error("Damaged save file");
  const auto decode=[&](bool legacy) {
- std::stringstream payload(bytes,std::ios::in|std::ios::out|std::ios::binary);Archive archive(payload,true);archive.legacyWorld=legacy;World candidate;SimulationClock candidateClock;archive(candidate,candidateClock);
+ std::stringstream payload(bytes,std::ios::in|std::ios::out|std::ios::binary);Archive archive(payload,true);archive.legacyWorld=legacy;archive.demographicFormat=info.format>=3;archive.strategicFormat=info.format>=4;archive.researchFormat=info.format>=5;archive.vehicleFormat=info.format>=6;archive.exclusiveResearchFormat=info.format>=7;World candidate;SimulationClock candidateClock;archive(candidate,candidateClock);
  if(payload.peek()!=std::char_traits<char>::eof() || candidate.size<1 || candidate.size>150 || candidate.tiles.size()!=std::size_t(candidate.size*candidate.size) || candidate.profiles.empty() || candidate.profiles.size()>30 || candidate.controlledCountry<0 || candidate.controlledCountry>=int(candidate.profiles.size()) || candidateClock.speed<1 || candidateClock.speed>5)throw std::runtime_error("Invalid saved world");
  for(auto& d:candidate.divisions)if(!candidate.contains(d.q,d.r)||d.owner<0||d.owner>=int(candidate.profiles.size()))throw std::runtime_error("Invalid saved division");
+ if(info.format>=4) {
+  const auto validTile=[&](int tile){return tile>=0 && tile<int(candidate.tiles.size());};
+  if(candidate.strategic.strikes.size()>4096 || candidate.strategic.batteries.size()>30000 ||
+     !std::isfinite(candidate.strategic.hours) || candidate.strategic.hours<0)throw std::runtime_error("Invalid saved strategic operations");
+  for(const auto& battery:candidate.strategic.batteries) {
+   if(battery.id<1 || battery.owner<0 || battery.owner>=int(candidate.profiles.size()) || !validTile(battery.tile) ||
+      !std::isfinite(battery.health) || battery.health<0 || battery.health>1 || !std::ranges::all_of(battery.route,validTile))
+    throw std::runtime_error("Invalid saved missile battery");
+  }
+  for(const auto& strike:candidate.strategic.strikes) {
+   const auto& order=strike.order;
+   if(strike.id<1 || order.owner<0 || order.owner>=int(candidate.profiles.size()) || !validTile(order.origin) ||
+      std::ranges::find(hoi5::strategicWeapons,order.weapon)==hoi5::strategicWeapons.end() || order.count<1 || order.count>8 ||
+      order.targets.empty() || order.targets.size()>8 || !std::ranges::all_of(order.targets,validTile) || strike.projectiles.size()>8 ||
+      (order.platform!=hoi5::StrikePlatform::ground && order.platform!=hoi5::StrikePlatform::air) ||
+      strike.phase<hoi5::StrikePhase::preparing || strike.phase>hoi5::StrikePhase::cancelled ||
+      (strike.active() && order.platform==hoi5::StrikePlatform::air && (order.source<0 || order.source>=int(candidate.air.wings.size()))))
+    throw std::runtime_error("Invalid saved strategic strike");
+   for(const auto& salvo:strike.projectiles)if(!salvo.weapon || !validTile(salvo.origin) || !validTile(salvo.current) || !validTile(salvo.target) ||
+      !std::isfinite(salvo.remaining) || salvo.remaining<0 || !std::isfinite(salvo.distance) || salvo.distance<=0)
+    throw std::runtime_error("Invalid saved strategic projectile");
+  }
+ }
  for(auto& d:candidate.divisions) {
   for(const auto& design:hoi5::divisionTemplates) if(d.design->key==design.key && !design.key.empty()) {d.design=&design;break;}
   if(d.design->key.empty()) for(const auto& design:candidate.playerDesigns) if(d.design->name==design->design.name && d.design->capacity==design->design.capacity){d.design=&design->design;break;}
  }
  if(legacy){candidate.tileStorageSnapshots.resize(candidate.profiles.size());candidate.refreshControlledSummary();if(candidate.campaignSeed==0)candidate.campaignSeed=candidate.news.seedValue();}
+ if(info.format<3) {
+  // Old populations included serving troops. Seed civilian cohorts once, then
+  // remove only the people actually alive in deployed formations.
+  candidate.ensureDemographics();
+  std::vector<double> serving(candidate.profiles.size());
+  for(const auto& unit:candidate.divisions)
+   if(unit.combat.strength>0 && unit.manpower>0)serving[unit.owner]+=unit.manpower;
+  for(int owner=0;owner<int(serving.size());++owner) {
+   double missing=std::max(0.,serving[owner]-candidate.civilianRecruitable(owner));
+   // Old saves have no age/sex data. Calibrate that initial estimate to the
+   // known serving army, transferring residents without inventing population.
+   for(int i=0;i<int(candidate.tiles.size()) && missing>1e-9;++i) {
+    if(candidate.tiles[i].owner!=owner || candidate.tiles[i].water)continue;
+    auto& cohorts=candidate.demographics[i].cohorts;
+    for(int cohort=0;cohort<6 && missing>1e-9;++cohort)if(cohort!=2) {
+     const double moved=std::min(missing,cohorts[cohort]);
+     cohorts[cohort]-=moved;cohorts[2]+=moved;missing-=moved;
+    }
+   }
+  }
+  candidate.refreshDemographicTotals();
+  candidate.refreshDemographicTotals();
+  for(const auto& unit:candidate.divisions)
+   if(unit.combat.strength>0 && unit.manpower>0)candidate.mobilizePeople(unit.owner,unit.manpower);
+  for(int owner=0;owner<int(candidate.profiles.size());++owner)candidate.refreshManpowerReserve(owner);
+  if(candidate.demographicEconomyDirty)candidate.rebuildEconomy();
+  if(candidate.demographicEconomyDirty)candidate.rebuildEconomy();
+ } else {
+  if(candidate.demographics.size()!=candidate.tiles.size())throw std::runtime_error("Invalid saved demographics");
+  for(const auto& population:candidate.demographics)for(double cohort:population.cohorts)
+   if(!std::isfinite(cohort) || cohort<0)throw std::runtime_error("Invalid saved demographic cohort");
+  candidate.ensureDemographics();
+ }
+ if(info.format<7)candidate.migrateExclusiveResearch();
+ candidate.validateResearchVehicles();candidate.ensureResearch();
  candidate.saveBacking=archive.backing;clock=candidateClock;return candidate;
  };
  if(info.format==1){try{return decode(false);}catch(const std::exception&){return decode(true);}}

@@ -5,6 +5,37 @@
 #include <iostream>
 
 int main() {
+    // Ordinary unmet preferences must not radicalize a healthy country over decades.
+    // Exercise the real daily support, legitimacy and faction feedback together.
+    hoi5::Diplomacy politics;
+    politics.countries.resize(1);
+    std::vector<hoi5::StartingProfile> profiles(1);
+    profiles[0].population = 20000000;
+    profiles[0].budget = 20000000;
+    auto& state = politics.countries[0];
+    state.warSupport = .49;
+    state.externalAccess = false;
+    for (int day = 1; day <= 365*30; ++day) politics.advance(day,profiles);
+    if (std::ranges::any_of(state.factionRadicalization,[](double r) { return r > .01; })) return 1;
+    // Existing extremism also recedes after hardship ends, even without a program
+    // satisfying every faction's individual preference.
+    state.factionRadicalization.fill(1.);
+    for (int day = 365*30+1; day <= 365*50; ++day) politics.advance(day,profiles);
+    if (std::ranges::any_of(state.factionRadicalization,[](double r) { return r > .01; })) return 1;
+    // Sustained deprivation still creates a genuine political crisis.
+    state.food = state.goods = 0;
+    for (int day = 365*50+1; day <= 365*53; ++day) politics.advance(day,profiles);
+    if (state.factionRadicalization[1] < .75 || !state.civilWarRisk(1)) return 1;
+    hoi5::Diplomacy mild;
+    mild.countries.resize(1);
+    auto& moderate = mild.countries[0];
+    moderate.food = .9; moderate.goods = 1.;
+    moderate.foodPrice = moderate.goodsPrice = 3.;
+    for (int day=1;day<=365*20;++day) mild.advance(day,profiles);
+    if (*std::ranges::max_element(moderate.factionRadicalization) >= .35 ||
+        moderate.factionRadicalization[1] <= .1) return 1;
+    if (std::ranges::any_of(moderate.factionRadicalization,[](double r) { return r > .35; })) return 1;
+    if (moderate.factionRadicalization[1] < .1) return 1; // Discontent still has a political cost.
     hoi5::Production production{};
     production[hoi5::raw].outputs["food"] = 150;
     production[hoi5::upkeep].inputs = {{"food",300},{"consumer_goods",300},{"coal",900}};

@@ -1,5 +1,6 @@
 #pragma once
 #include "production.hpp"
+#include "demographics.hpp"
 #include <utility>
 
 namespace hoi5 {
@@ -13,6 +14,7 @@ template<class Tile> class DerivedEconomyIndex {
     std::vector<Snapshot> snapshots;
     std::vector<double> populations,efficiencies,scales;
     std::vector<ProductionPlan> plans;
+    std::vector<std::array<double,6>> cohortSnapshots;
     static bool sameBuildings(const auto& a,const auto& b) {
         return std::ranges::equal(a,b,[](const auto& x,const auto& y){return x.area==y.area && x.health==y.health;});
     }
@@ -33,14 +35,20 @@ public:
         s.population=tile.population;s.movement=tile.movementCost;s.agriculture=agricultureScore(tile.natural);
         s.buildings=tile.buildings;s.deposits=tile.deposits;
     }
-    template<class Profile> void scan(const std::vector<Tile>& tiles,const std::vector<Profile>& countries,const std::vector<ProductionPlan>& currentPlans) {
+    template<class Profile> void scan(const std::vector<Tile>& tiles,const std::vector<Profile>& countries,const std::vector<ProductionPlan>& currentPlans,
+                                      const std::vector<Demographics>* demographics=nullptr) {
         const auto count=countries.size();const bool fresh=snapshots.size()!=tiles.size();
         if(fresh) snapshots.assign(tiles.size(),{});
         territory.assign(count,{});offshore.clear();dirty.assign(count,fresh);supplyDirty.assign(count,fresh);supplyChanged=fresh;
         bool sharedSeaChanged=false;
         const auto mark=[&](int owner){if(owner>=0 && owner<int(count)) dirty[owner]=true;};
+        const bool freshCohorts=demographics && cohortSnapshots.size()!=tiles.size();
+        if(freshCohorts) cohortSnapshots.resize(tiles.size());
         for(int i=0;i<int(tiles.size());++i) {
             const auto& tile=tiles[i];auto& old=snapshots[i];
+            if(demographics && i<int(demographics->size()) && (freshCohorts || cohortSnapshots[i]!=(*demographics)[i].cohorts)) {
+                mark(old.owner);mark(tile.owner);cohortSnapshots[i]=(*demographics)[i].cohorts;
+            }
             if(tile.owner>=0 && tile.owner<int(count)) territory[tile.owner].push_back(i);
             if((tile.water || tile.natural.water>.55) && std::ranges::any_of(tile.deposits,[](const auto& d){return d.resource=="phosphorite";})) offshore.push_back(i);
             const bool ownership=old.owner!=tile.owner || old.water!=tile.water || old.sea!=(tile.natural.water>.55);

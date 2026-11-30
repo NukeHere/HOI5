@@ -12,13 +12,82 @@ inline int checkSaveGame(const std::filesystem::path& directory) {
  original.divisions.front().postBattleRoute={original.capitals[0]};
  original.diplomacy.offers.push_back({1,0,100,hoi5::ForeignAction::alliance});
  original.training.push_back({1,original.capitals[1],0,17,123456.,original.nextTrainingId++});
+ original.ensureDemographics();
+ // Non-default composition must survive, rather than being reseeded from totals.
+ for(auto& population:original.demographics) {
+  const double shifted=population.cohorts[0]*.07;
+  population.cohorts[0]-=shifted;population.cohorts[5]+=shifted;
+ }
+ original.demographicEconomyDirty=true;original.rebuildEconomy();
+ for(int owner=0;owner<int(original.profiles.size());++owner) {
+  const auto fresh=hoi5::monthlyTreasury(original.tiles,owner,original.profiles[owner].population,nullptr,&original.demographics);
+  if(std::abs(fresh.social-original.treasury[owner].social)>1e-6)
+   throw std::runtime_error("Age-only change left treasury cache stale");
+ }
  const auto snapshot=[](World& world,hoi5::SimulationClock& clock){std::stringstream stream(std::ios::in|std::ios::out|std::ios::binary);hoi5::save::Archive archive(stream,false);archive(world,clock);return stream.str();};
  const auto path=directory/"roundtrip.h5save";
+ {
+  // The last released demographic format has no strategic suffix.
+  std::stringstream payload(std::ios::in|std::ios::out|std::ios::binary);
+  hoi5::save::Archive archive(payload,false);archive.strategicFormat=false;archive.researchFormat=false;archive.vehicleFormat=false;archive(original,clock);
+  const auto data=payload.str();const auto oldPath=directory/"format3.h5save";
+  {std::ofstream out(oldPath,std::ios::binary|std::ios::trunc);
+   out<<"HOI5_SAVE\n3 "<<std::quoted(std::string(gameVersion))<<' '<<original.campaignSeed<<' '<<clock.elapsedHours<<' '
+      <<std::quoted(std::string(original.countryNames[original.controlledCountry]))<<' '<<data.size()<<' '<<hoi5::save::hash(data)<<'\n';out.write(data.data(),data.size());}
+  hoi5::SimulationClock oldClock;auto old=hoi5::save::readGame(oldPath,oldClock);
+  if(old.profiles[0].population!=original.profiles[0].population || old.demographics[0].cohorts!=original.demographics[0].cohorts || !old.strategic.strikes.empty())
+   throw std::runtime_error("Demographic format-3 migration lost residents or invented strikes");
+ }
  std::error_code ec;std::filesystem::remove(path,ec);
  hoi5::save::writeGame(path,original,clock);
  hoi5::SimulationClock restoredClock;auto restored=hoi5::save::readGame(path,restoredClock);
  if(snapshot(original,clock)!=snapshot(restored,restoredClock))throw std::runtime_error("Save roundtrip mismatch");
  if(restored.divisions.front().design!=&restored.playerDesigns.back()->design)throw std::runtime_error("Custom template identity lost");
+ for(std::size_t i=0;i<original.demographics.size();++i)
+  if(original.demographics[i].cohorts!=restored.demographics[i].cohorts)throw std::runtime_error("Demographic cohorts lost on load");
+ for(double legacyPopulationScale:{0.,1.5,.5}) {
+  // Emit the genuine format-2 layout (without the appended cohort vector).
+  auto old=original;
+  std::vector<double> soldiers(old.profiles.size());
+  for(const auto& unit:old.divisions)if(unit.combat.strength>0 && unit.manpower>0)
+   soldiers[unit.owner]+=unit.manpower;
+  for(int owner=0;owner<int(soldiers.size());++owner)old.returnPeople(owner,soldiers[owner]);
+  if(legacyPopulationScale>0) {
+   // More serving men than the inferred male working-age cohort: migration
+   // must revise its age/sex estimate, not duplicate troops or create people.
+   double remaining=soldiers[0]*legacyPopulationScale;
+   for(auto& tile:old.tiles)if(tile.owner==0) {
+    tile.population=tile.water ? 0. : remaining;
+    if(!tile.water)remaining=0.;
+   }
+   old.profiles[0].population=soldiers[0]*legacyPopulationScale;
+  }
+  std::vector<double> previousPopulation(old.profiles.size());
+  for(const auto& tile:old.tiles)if(tile.owner>=0)previousPopulation[tile.owner]+=tile.population;
+  std::stringstream payload(std::ios::in|std::ios::out|std::ios::binary);
+  hoi5::save::Archive legacyArchive(payload,false);legacyArchive.demographicFormat=false;legacyArchive.strategicFormat=false;legacyArchive.researchFormat=false;legacyArchive.vehicleFormat=false;legacyArchive(old,clock);
+  const auto data=payload.str();const auto legacyPath=directory/"format2.h5save";
+  {std::ofstream out(legacyPath,std::ios::binary|std::ios::trunc);
+   out<<"HOI5_SAVE\n2 "<<std::quoted(std::string(gameVersion))<<' '<<old.campaignSeed<<' '<<clock.elapsedHours<<' '
+      <<std::quoted(std::string(old.countryNames[old.controlledCountry]))<<' '<<data.size()<<' '<<hoi5::save::hash(data)<<'\n';
+   out.write(data.data(),data.size());}
+  hoi5::SimulationClock migratedClock;auto migrated=hoi5::save::readGame(legacyPath,migratedClock);
+  std::vector<double> civilian(migrated.profiles.size());
+  for(const auto& tile:migrated.tiles)if(tile.owner>=0)civilian[tile.owner]+=tile.population;
+  for(int owner=0;owner<int(civilian.size());++owner)
+   if(std::abs(civilian[owner]-std::max(0.,previousPopulation[owner]-soldiers[owner]))>1e-5)
+    throw std::runtime_error("Legacy army was not removed exactly once");
+  for(std::size_t i=0;i<old.divisions.size();++i)
+   if(migrated.divisions[i].manpower!=old.divisions[i].manpower)
+    throw std::runtime_error("Legacy migration changed serving troops");
+  const auto migratedBefore=snapshot(migrated,migratedClock);
+  migrated.ensureDemographics();migrated.ensureDemographics();
+  if(snapshot(migrated,migratedClock)!=migratedBefore)throw std::runtime_error("Repeated demographics initialization changed migrated state");
+  const auto upgradedPath=directory/"format2-upgraded.h5save";
+  hoi5::save::writeGame(upgradedPath,migrated,migratedClock,true);
+  auto upgraded=hoi5::save::readGame(upgradedPath,migratedClock);
+  if(snapshot(upgraded,migratedClock)!=migratedBefore)throw std::runtime_error("Upgraded legacy demographics changed on reload");
+ }
  for(int hour=73;hour<=96;++hour){original.advance(1);restored.advance(1);}
  if(snapshot(original,clock)!=snapshot(restored,restoredClock))throw std::runtime_error("Loaded campaign diverged");
  std::ifstream input(path,std::ios::binary);std::string bytes{std::istreambuf_iterator<char>(input),{}};
@@ -31,7 +100,7 @@ inline int checkSaveGame(const std::filesystem::path& directory) {
  expectFailure("truncated.h5save",bytes.substr(0,bytes.size()/2));
  auto future=bytes;future.replace(future.find('\n')+1,1,"9");expectFailure("future.h5save",future);
  // The first public draft omitted the optional world suffix; retain its reader.
- std::stringstream legacyStream(std::ios::in|std::ios::out|std::ios::binary);hoi5::save::Archive legacyArchive(legacyStream,false);legacyArchive.legacyWorld=true;const auto originalSeed=original.campaignSeed;original.campaignSeed=0;legacyArchive(original,clock);original.campaignSeed=originalSeed;
+ std::stringstream legacyStream(std::ios::in|std::ios::out|std::ios::binary);hoi5::save::Archive legacyArchive(legacyStream,false);legacyArchive.legacyWorld=true;legacyArchive.demographicFormat=false;legacyArchive.strategicFormat=false;legacyArchive.researchFormat=false;legacyArchive.vehicleFormat=false;const auto originalSeed=original.campaignSeed;original.campaignSeed=0;legacyArchive(original,clock);original.campaignSeed=originalSeed;
  const auto legacyBytes=legacyStream.str();std::ostringstream legacyHeader;
  legacyHeader<<"HOI5_SAVE\n1 "<<std::quoted(std::string(gameVersion))<<' '<<original.campaignSeed<<' '<<clock.elapsedHours<<' '<<std::quoted(std::string(original.countryNames[original.controlledCountry]))<<' '<<legacyBytes.size()<<' '<<hoi5::save::hash(legacyBytes)<<'\n';
  auto legacyPath=write("legacy.h5save",legacyHeader.str()+legacyBytes);auto legacyWorld=hoi5::save::readGame(legacyPath,restoredClock);

@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <span>
 #include <string>
@@ -66,6 +67,11 @@ class News {
     std::uint64_t worldSeed;
     std::filesystem::path logPath;
     bool logFailed{};
+    // Kept out of save data. Retaining this token also prevents address reuse
+    // from making a reloaded archive look identical to a panel's old cache.
+    std::shared_ptr<const int> viewIdentity = std::make_shared<const int>(0);
+    struct ImportantLookup { int revision = -1, minDay{}, id{}; };
+    mutable std::map<std::pair<int,std::string>,ImportantLookup> importantLookups;
 
     static void writeLogDate(std::ostream& out,int day) {
         using namespace std::chrono;
@@ -103,13 +109,36 @@ class News {
     }
 
 public:
-    template<class Archive> void saveFields(Archive& archive) { archive(tradeRecords,lastTradeDay,battleLosses,lastLogisticsDay,alerts,items,nextId,lastDailyDay,lastTemplateDay,rng,pendingNotices,worldSeed); }
+    template<class Archive> void saveFields(Archive& archive) {
+        archive(tradeRecords,lastTradeDay,battleLosses,lastLogisticsDay,alerts,items,nextId,lastDailyDay,lastTemplateDay,rng,pendingNotices,worldSeed);
+        viewIdentity = std::make_shared<const int>(0);
+        importantLookups.clear();
+    }
     explicit News(std::uint64_t seed = 0) : worldSeed(seed) {
         PythonSeed pythonSeed{seed};
         rng.seed(pythonSeed);
     }
+    News(const News&) = default;
+    News(News&&) = default;
+    News& operator=(News&&) = default;
+    News& operator=(const News& other) {
+        if (this != &other) {
+            News copy(other);
+            *this = std::move(copy);
+            viewIdentity = std::make_shared<const int>(0);
+        }
+        return *this;
+    }
 
     std::uint64_t seedValue() const { return worldSeed; }
+
+    struct ViewStamp {
+        std::shared_ptr<const int> identity;
+        const NewsItem* newest;
+        int nextId;
+        bool operator==(const ViewStamp&) const = default;
+    };
+    ViewStamp viewStamp() const { return {viewIdentity,items.empty() ? nullptr : &items.front(),nextId}; }
 
     void resumeLog(const std::filesystem::path& path) {
         logPath=path;std::error_code error;
@@ -228,9 +257,21 @@ public:
     }
 
     const NewsItem* latestImportant(int viewer,std::string_view key,int minDay) const {
-        for (const auto& item : items)
-            if (item.key == key && item.day >= minDay && item.important() && item.visibleTo(viewer)) return &item;
-        return nullptr;
+        // Warning icons ask this every rendered frame, including when no such
+        // news exists. Cache IDs rather than pointers so copies remain valid.
+        auto& lookup = importantLookups[{viewer,std::string(key)}];
+        if (lookup.revision != nextId || lookup.minDay != minDay) {
+            lookup = {nextId,minDay,0};
+            for (const auto& item : items)
+                if (item.key == key && item.day >= minDay && item.important() && item.visibleTo(viewer)) {
+                    lookup.id = item.id;
+                    break;
+                }
+        }
+        if (!lookup.id) return nullptr;
+        const auto item = std::lower_bound(items.begin(),items.end(),lookup.id,
+            [](const NewsItem& entry,int id) { return entry.id > id; });
+        return item == items.end() || item->id != lookup.id ? nullptr : &*item;
     }
 
     template<class CountryName,class ResourceName>

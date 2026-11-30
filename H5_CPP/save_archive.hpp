@@ -119,6 +119,12 @@ class Archive {
 public:
  bool reading;
  bool legacyWorld=false;
+ // Demographics are appended to World in format 3; older payload layouts stay unchanged.
+ bool demographicFormat=true;
+ bool strategicFormat=true;
+ bool researchFormat=true;
+ bool vehicleFormat=true;
+ bool exclusiveResearchFormat=true;
  std::shared_ptr<Backing> backing=std::make_shared<Backing>();
  Archive(std::iostream& stream,bool reading):stream(stream),reading(reading) {}
  void bytes(void* address,std::size_t count) {

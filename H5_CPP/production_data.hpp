@@ -80,6 +80,8 @@ inline const Recipe recipes[] = {
     {finished, industry, "military", "", 25, {{"steel",10}, {"machinery",4}, {"electronics",5}, {"chemicals",2}}, {{"short_range_aa",1}}, "short_range_aa"},
     {finished, industry, "military", "", 12, {{"steel",20}, {"machinery",8}, {"electronics",12}, {"chemicals",4}}, {{"medium_range_sam",1}}, "medium_range_sam"},
     {finished, industry, "military", "", 6, {{"steel",40}, {"machinery",16}, {"electronics",24}, {"chemicals",8}}, {{"long_range_sam",1}}, "long_range_sam"},
+    {finished,industry,"military","",2,{{"steel",40},{"vehicles",12},{"electronics",15},{"machinery",10}},{{"missile_launcher",1}},"missile_launcher"},
+    {finished,industry,"military","",.25,{{"uranium",100},{"electronics",60},{"machinery",20},{"chemicals",100}},{{"nuclear_warhead",1}},"nuclear_warhead"},
     {finished, industry, "military", "", 15, {{"steel",12}, {"machinery",6}, {"electronics",20}, {"chemicals",2.4}}, {{"radar_unit",1}}, "radar_unit"},
 };
 inline const Stockpile lifeSupport = {{"food",8100}, {"consumer_goods",150}, {"construction_goods",100}, {"refined_fuel",260}, {"chemicals",95}, {"vehicles",10}, {"electronics",2}};

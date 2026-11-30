@@ -51,4 +51,30 @@ int main() {
             plans[rng()%6][0].power+=1;
         }
     }
+    {
+        std::vector<Tile> populationTiles(3);
+        for(int i=0;i<3;++i)populationTiles[i].owner=i;
+        std::vector<Profile> profiles(3);
+        std::vector<ProductionPlan> productionPlans(3);
+        std::vector<Demographics> people(3,Demographics::fromPopulation(10000));
+        DerivedEconomyIndex<Tile> ages;
+        const auto scan=[&] {ages.scan(populationTiles,profiles,productionPlans,&people);};
+        scan();ages.commit(profiles,productionPlans);scan();
+        check(std::ranges::none_of(ages.dirty,[](auto x){return x;}));
+        const double previous=people[1].total();
+        const auto treasuryBefore=monthlyTreasury(populationTiles,1,profiles[1].population,nullptr,&people);
+        people[1].cohorts[2]-=100;people[1].cohorts[5]+=100;
+        check(people[1].total()==previous && populationTiles[1].population==10000);
+        const auto treasuryAfter=monthlyTreasury(populationTiles,1,profiles[1].population,nullptr,&people);
+        check(treasuryBefore.population!=treasuryAfter.population && treasuryBefore.social!=treasuryAfter.social);
+        scan();
+        check(!ages.dirty[0] && ages.dirty[1] && !ages.dirty[2]);
+        check(!ages.supplyChanged && std::ranges::none_of(ages.supplyDirty,[](auto x){return x;}));
+        ages.commit(profiles,productionPlans);scan();
+        check(std::ranges::none_of(ages.dirty,[](auto x){return x;}));
+        populationTiles[1].owner=2;
+        people[1].cohorts[0]-=50;people[1].cohorts[4]+=50;
+        scan();
+        check(!ages.dirty[0] && ages.dirty[1] && ages.dirty[2]);
+    }
 }

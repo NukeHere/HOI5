@@ -65,6 +65,9 @@ struct ProductionPanel {
     ProductionPlan* plan{};
     std::function<void()> changed;
     std::function<void()> close;
+    std::function<void(std::string_view)> designer;
+    std::function<std::string(std::string_view)> researchRequirement;
+    std::function<double(std::string_view)> moneyCost;
     std::function<std::string(std::string_view)> name;
     float scroll{}, catalogScroll{}, maximumScroll{}, catalogMaximumScroll{};
     bool catalogOpen{}, confirmDuplicate{};
@@ -220,6 +223,7 @@ struct ProductionPanel {
         bounds={{0,90},{width,bottom-90}}; listBounds={{12,205},{width-36,std::max(60.f,bottom-217)}};
         box(window,bounds,{19,27,35,252},{100,123,144}); productionGlyph(window,{20,105},36,"factory");
         text(window,font,"Производство",{68,105},26);
+        if(designer)button(window,font,"Боевые машины / конструктор",{{300,103},{320,32}},[this]{designer("");},"Модели танков, БМП, БМД и БТР");
         text(window,font,"Всего "+formatAmount(model.totalPower)+" ПМ    Свободно "+formatAmount(model.unusedPower)+" ПМ",{22,149},20,{218,204,157});
         text(window,font,"Приоритет сверху вниз",{22,179},16,muted);
         text(window,font,"На месяц",{292,179},15,green);
@@ -241,6 +245,9 @@ struct ProductionPanel {
             box(window,{{16,y},{4,rowHeight-10}},status);
             productionGlyph(window,{28,y+9},34,line.recipe,status);
             text(window,font,std::to_string(index+1)+". "+name(line.recipe),{74,y+12},22,{230,236,242},right-290);
+            if(std::ranges::find(line.limits,"technology")!=line.limits.end())
+                text(window,font,"Нужна технология: "+(researchRequirement?researchRequirement(line.recipe):"исследование"),{74,y+39},12,yellow,right-100);
+            else if(std::ranges::find(line.limits,"treasury")!=line.limits.end())text(window,font,"Выпуск ограничен деньгами",{74,y+39},12,yellow);
             button(window,font,"Вверх",{{right-179,y+10},{64,28}},[this,index] { if(plan && index>0) { moveProductionLine(*plan,index,index-1); if(changed) changed(); } },"Повысить приоритет");
             button(window,font,"Вниз",{{right-109,y+10},{64,28}},[this,index] { if(plan && index+1<int(plan->size())) { moveProductionLine(*plan,index,index+1); if(changed) changed(); } },"Понизить приоритет");
             button(window,font,"X",{{right-39,y+10},{28,28}},[this,index] { if(plan && index<int(plan->size())) { plan->erase(plan->begin()+index); if(changed) changed(); } },"Удалить рецепт");
@@ -310,11 +317,18 @@ struct ProductionPanel {
         window.setView(old); scrollbar(window,catalogTrack,catalogScroll,catalogMaximumScroll,catalogBounds.size.y);
         const auto* recipe=productionRecipe(selected); if(!recipe) return;
         const float x=left+width*.49f, detailWidth=width*.49f-20;
+        if(designer && (selected=="tank" || selected=="old_ifv"))
+            button(window,font,"Создать модель",{{left+width*.49f,bottom-102},{detailWidth,34}},[this]{designer(selected);},"Открыть конструктор новой модели");
         productionGlyph(window,{x,top+100},46,selected);
         text(window,font,name(selected),{x+54,top+103},23,sf::Color::White,detailWidth-54);
         text(window,font,"Назначить: "+formatAmount(previewPower)+" ПМ",{x,top+160},21,yellow);
         slider(window,{{x,top+195},{detailWidth,28}},-1,previewPower,std::max({1.,totalPower,previewPower}));
-        text(window,font,"Вход за месяц",{x,top+239},19,muted);
+        const double cash=moneyCost?moneyCost(selected)*recipe->rate*previewPower/recipe->powerCost:0.;
+        text(window,font,"Вход за месяц"+(cash>0?" · деньги "+formatAmount(cash):""),{x,top+239},17,muted);
+        if(researchRequirement) {
+            const auto required=researchRequirement(selected);
+            if(!required.empty())text(window,font,"Требуется: "+required,{x,top+74},14,yellow,detailWidth);
+        }
         float y=top+270;
         for(auto [key,amount]:recipe->inputs) if(amount>0) {
             const double need=amount*recipe->rate*previewPower/recipe->powerCost;

@@ -1,0 +1,352 @@
+// Included inside World. Strategic projectiles own their AirSalvo, preserving
+// the old salvo/save layout and using the same physical interception paths.
+    hoi5::MissileBattery* missileBattery(int id) {
+        auto found=std::ranges::find(strategic.batteries,id,&hoi5::MissileBattery::id);
+        return found==strategic.batteries.end()?nullptr:&*found;
+    }
+    bool strategicWingBusy(int wing) const {
+        return std::ranges::any_of(strategic.strikes,[&](const auto& strike) {
+            return strike.active() && strike.order.platform==hoi5::StrikePlatform::air && strike.order.source==wing;
+        });
+    }
+    bool strategicBatteryBusy(int battery) const {
+        return std::ranges::any_of(strategic.strikes,[&](const auto& strike) {
+            return strike.active() && strike.order.platform==hoi5::StrikePlatform::ground && strike.order.source==battery;
+        });
+    }
+    bool strategicGroundCanEnter(int owner,int tile) const {
+        return tile>=0 && tile<int(tiles.size()) && !tiles[tile].water && tiles[tile].supply>=.25 &&
+            (tiles[tile].owner<0 || diplomacy.canTransit(owner,tiles[tile].owner)) && !defended(tile,owner);
+    }
+    std::string strategicLaunchError(const hoi5::StrategicOrder& order,int tile) const {
+        if(!strategicGroundCanEnter(order.owner,tile))return "Нужна доступная сухопутная клетка со снабжением от 25%, вне боя";
+        const auto battery=std::ranges::find(strategic.batteries,order.source,&hoi5::MissileBattery::id);
+        if(battery==strategic.batteries.end())return "Выберите ракетный комплекс";
+        if(battery->tile!=tile && landRoute(battery->tile,tile,[&](int next){return strategicGroundCanEnter(order.owner,next);}).empty())
+            return "Комплекс не может добраться до выбранной клетки";
+        return {};
+    }
+    std::string deployMissileBattery(int owner,int tile) {
+        if(owner<0 || owner>=int(profiles.size()) || tile<0 || tile>=int(tiles.size()) ||
+            tiles[tile].owner!=owner || tiles[tile].water || tiles[tile].supply<.25 || defended(tile,owner))
+            return "Нужна своя снабжаемая клетка вне боя";
+        if(hoi5::value(stockpiles[owner],"missile_launcher")<1.) return "Нет ракетного комплекса на складе: назначьте его производство";
+        stockpiles[owner]["missile_launcher"]-=1.;
+        strategic.batteries.push_back({strategic.nextBattery++,owner,tile});return {};
+    }
+    bool hostileMissileBattery(int owner,int tile) const {
+        return std::ranges::any_of(strategic.batteries,[&](const auto& battery) {
+            return battery.tile==tile && battery.health>0 && diplomacy.hostile(owner,battery.owner);
+        });
+    }
+    bool strategicTargetValid(int owner,int target) const {
+        return target>=0 && target<int(tiles.size()) &&
+            (tiles[target].owner<0 || airTargetValid(owner,target,true));
+    }
+    std::string_view strategicObject(const hoi5::StrategicOrder& order,int target) const {
+        if((order.categories&(1u<<8)) && hostileMissileBattery(order.owner,target))return "missile_launcher";
+        hoi5::AirWing probe{order.owner,order.origin,5,1};
+        for(unsigned i=0;i<hoi5::strikeCategories.size()-1;++i)
+            if(order.categories&(1u<<i))probe.targetPriorities.push_back(hoi5::strikeCategories[i].first);
+        // An explicitly selected launcher-only category must not fall back to buildings.
+        if(probe.targetPriorities.empty())return {};
+        const auto [score,object]=strategicTileScore(probe,target,true);
+        if(score<=0)return {};
+        return object==hoi5::buildingCount ? std::string_view("air_defense") :
+            object==hoi5::buildingCount+1 ? std::string_view("enemy_units") : hoi5::airTargetObject(object);
+    }
+    int strategicAircraftType(const hoi5::StrategicOrder& order) const {
+        if(order.source<0 || order.source>=int(air.wings.size()))return -1;
+        const auto& wing=air.wings[order.source];
+        if(order.weapon<0 || order.weapon>=int(std::size(hoi5::munitions)))return -1;
+        for(int type:{5,2,1,3})if(wing.readyForType(type)>0 &&
+            std::ranges::find(hoi5::aircraftMunitions[type],hoi5::munitions[order.weapon].key)!=hoi5::aircraftMunitions[type].end())return type;
+        return -1;
+    }
+    std::string strategicOrderError(const hoi5::StrategicOrder& order,bool reserve=true) const {
+        if(order.owner<0 || order.owner>=int(profiles.size()))return "Неизвестная страна";
+        if(std::ranges::find(hoi5::strategicWeapons,order.weapon)==hoi5::strategicWeapons.end() ||
+            order.count<1 || order.count>8 || order.categories==0 || order.categories>=(1u<<9))return "Неверный боеприпас, залп или категории целей";
+        if(order.nuclear && order.weapon==7)return "Ядерный заряд совместим с крылатыми и баллистическими ракетами";
+        if(order.origin<0 || order.origin>=int(tiles.size()))return "Выберите гекс запуска";
+        if(order.targets.empty() || order.targets.size()>8 || int(order.targets.size())>order.count)return "Выберите от 1 до 8 целей; ракет должно хватить на каждую";
+        if(order.repeat && (order.interval<24 || order.maximumVolleys<2 || order.maximumVolleys>20))return "Повтор: не чаще суток, от 2 до 20 залпов";
+        if(order.platform==hoi5::StrikePlatform::ground) {
+            const auto battery=std::ranges::find(strategic.batteries,order.source,&hoi5::MissileBattery::id);
+            if(battery==strategic.batteries.end() || battery->owner!=order.owner || battery->health<=0)return "Выберите исправный наземный комплекс";
+            if(order.weapon==7)return "Проникающая бомба требует авиации";
+            if(reserve && strategicBatteryBusy(order.source))return "Комплекс уже выполняет удар";
+            if(auto error=strategicLaunchError(order,order.origin);!error.empty())return error;
+        } else {
+            const int type=strategicAircraftType(order);
+            if(type<0)return "Нет готовых самолётов, совместимых с боеприпасом";
+            const auto& wing=air.wings[order.source];
+            if(wing.owner!=order.owner || !canUseAirbase(wing) || wing.cooldown>0 || wing.abortedHours>0)return "Носитель или авиабаза не готовы";
+            if(reserve && strategicWingBusy(order.source))return "Авиакрыло уже выполняет удар";
+            if(!airWingCanReach(wing,order.origin,type))return "Рубеж пуска вне радиуса самолётов";
+            if(wing.readyForType(type)<order.count)return "Для залпа нужен один готовый самолёт на боеприпас";
+            if(reserve && hoi5::value(stockpiles[order.owner],"refined_fuel")<order.count*(2.+hoi5::airHexDistance(wing.base,order.origin,size)))return "Не хватает топлива для вылета и возвращения";
+        }
+        const auto& weapon=hoi5::munitions[order.weapon];
+        for(int target:order.targets) {
+            if(!strategicTargetValid(order.owner,target))return "Выберите нейтральный гекс или гекс противника, с которым идёт война";
+            const int distance=hoi5::airHexDistance(order.origin,target,size);
+            if(distance<weapon.minRange || distance>weapon.maxRange)return "Цель вне минимальной / максимальной дальности боеприпаса";
+        }
+        if(reserve && hoi5::value(stockpiles[order.owner],weapon.key)<order.count)return "Не хватает спецбоеприпасов";
+        if(reserve && order.nuclear && hoi5::value(stockpiles[order.owner],"nuclear_warhead")<order.count)return "Не хватает ядерных боевых частей";
+        return {};
+    }
+    std::string createStrategicStrike(const hoi5::StrategicOrder& order,int parent=-1) {
+        if(auto error=strategicOrderError(order);!error.empty())return error;
+        if(std::ranges::count_if(strategic.strikes,[&](const auto& strike){return strike.order.owner==order.owner && strike.active();})>=32)
+            return "Одновременно допускается до 32 операций страны";
+        auto& stock=stockpiles[order.owner];stock[hoi5::munitions[order.weapon].key]-=order.count;
+        if(order.nuclear)stock["nuclear_warhead"]-=order.count;
+        hoi5::StrategicStrike strike;strike.id=strategic.nextStrike++;strike.order=order;strike.parent=parent;
+        strike.created=strategic.hours;strike.current=order.origin;
+        strike.preparation=order.platform==hoi5::StrikePlatform::ground ? 12. : 18.;
+        if(order.platform==hoi5::StrikePlatform::ground) {
+            auto* battery=missileBattery(order.source);
+            battery->route=landRoute(battery->tile,order.origin,[&](int next) {
+                return strategicGroundCanEnter(order.owner,next);
+            });
+        } else {
+            const auto& wing=air.wings[order.source];strike.sourceBase=wing.base;strike.current=wing.base;
+            strike.aircraftType=strategicAircraftType(order);strike.carrierCount=order.count;strike.survivingCarriers=order.count;
+            strike.routeDistance=hoi5::airHexDistance(wing.base,order.origin,size);
+            stock["refined_fuel"]-=order.count*(2.+strike.routeDistance);
+        }
+        strategic.strikes.push_back(std::move(strike));return {};
+    }
+    void endStrategicStrike(hoi5::StrategicStrike& strike,std::string reason,bool refund=false,bool cancelled=false) {
+        if(strike.order.platform==hoi5::StrikePlatform::ground) {
+            const auto* battery=missileBattery(strike.order.source);
+            if(!battery || battery->health<=0) {strike.carrierLosses=1;strike.order.repeat=false;}
+        }
+        if(refund && strike.order.platform==hoi5::StrikePlatform::ground) {
+            const auto* battery=missileBattery(strike.order.source);
+            refund=battery && battery->health>0 && tiles[battery->tile].owner==strike.order.owner;
+        }
+        if(refund && strike.order.platform==hoi5::StrikePlatform::air)
+            refund=strike.order.source>=0 && strike.order.source<int(air.wings.size()) &&
+                air.wings[strike.order.source].owner==strike.order.owner && canUseAirbase(air.wings[strike.order.source]) &&
+                air.wings[strike.order.source].base==strike.sourceBase;
+        if(refund && strike.payloadHeld) {
+            stockpiles[strike.order.owner][hoi5::munitions[strike.order.weapon].key]+=strike.order.count;
+            if(strike.order.nuclear)stockpiles[strike.order.owner]["nuclear_warhead"]+=strike.order.count;
+        }
+        strike.payloadHeld=false;strike.finished=strategic.hours;strike.reason=std::move(reason);
+        strike.phase=cancelled ? hoi5::StrikePhase::cancelled : hoi5::StrikePhase::finished;
+        const bool effect=strike.buildingDamage>1e-8 || strike.troopLosses>0 || strike.civilianLosses>0 || !strike.affectedTargets.empty();
+        strike.result=!effect ? hoi5::StrikeResult::failed :
+            strike.launched==strike.order.count && strike.intercepted==0 && strike.affectedTargets.size()==strike.order.targets.size() ?
+                hoi5::StrikeResult::success : hoi5::StrikeResult::partial;
+        if(strike.order.platform==hoi5::StrikePlatform::ground)if(auto* battery=missileBattery(strike.order.source))battery->route.clear();
+        if(strike.order.repeat && !cancelled && strike.order.maximumVolleys>1 && strike.launched>0)
+            strike.repeatAt=strategic.hours+strike.order.interval;
+        else strike.order.repeat=false;
+        news.report(diplomacy.day,"strategic_strike","Стратегический удар: "+std::string(hoi5::strikeResultName(strike.result)),
+            strike.reason+" Запущено: "+std::to_string(strike.launched)+", перехвачено: "+std::to_string(strike.intercepted)+
+            ", достигло цели: "+std::to_string(strike.arrived)+".",hoi5::NewsPriority::regular,strike.order.owner);
+    }
+    bool cancelStrategicStrike(int owner,int id) {
+        auto found=std::ranges::find(strategic.strikes,id,&hoi5::StrategicStrike::id);
+        if(found==strategic.strikes.end() || found->order.owner!=owner)return false;
+        found->order.repeat=false;found->repeatAt=0;
+        if(!found->active())return true;
+        if(found->phase==hoi5::StrikePhase::missiles)return false; // Already launched weapons cannot be recalled.
+        if(found->phase==hoi5::StrikePhase::approaching && found->order.platform==hoi5::StrikePlatform::air) {
+            found->reason="Вылет уже начался; автоматические повторы отключены";return true;
+        }
+        bool safe=found->order.platform==hoi5::StrikePlatform::air ? found->phase==hoi5::StrikePhase::preparing :
+            missileBattery(found->order.source) && missileBattery(found->order.source)->health>0;
+        endStrategicStrike(*found,"Операция отменена; дальнейшие повторы отключены",safe,true);return true;
+    }
+    void damageMissileBatteries(const hoi5::AirSalvo& salvo) {
+        for(auto& battery:strategic.batteries)if(battery.tile==salvo.target && battery.health>0 && diplomacy.hostile(salvo.owner,battery.owner)) {
+            const int hits=hoi5::sampleCombatHits(salvo.count,std::clamp(salvo.weapon->accuracy*.75,0.,1.),combatRandom);
+            battery.health=std::max(0.,battery.health-hits*salvo.weapon->damageMult*.45);
+        }
+    }
+    bool strategicImpact(hoi5::StrategicStrike& strike,hoi5::AirSalvo& salvo) {
+        struct Snapshot {double buildings{},civilians{};int soldiers{};};
+        const auto inside=[&](int tile) {return hoi5::airHexDistance(tile,salvo.target,size)<=(strike.order.nuclear?1:0);};
+        const auto measure=[&] {
+            Snapshot state;
+            for(int i=0;i<int(tiles.size());++i)if(inside(i)) {
+                state.civilians+=tiles[i].population;
+                for(const auto& b:tiles[i].buildings)state.buildings+=b.area*b.health;
+            }
+            for(const auto& unit:divisions)if(unit.combat.strength>0 && inside(unit.r*size+unit.q))state.soldiers+=unit.manpower;
+            return state;
+        };
+        const auto before=measure();bool changed=false;
+        const double batteryHealth=[&]{double n=0;for(const auto& b:strategic.batteries)if(inside(b.tile))n+=b.health;return n;}();
+        if(strike.order.nuclear) {
+            if(strike.arrived==1)news.report(diplomacy.day,"nuclear_strike","Применено ядерное оружие",
+                std::string(countryNames[strike.order.owner])+": взрыв на клетке ("+std::to_string(salvo.target%size)+", "+
+                std::to_string(salvo.target/size)+"). Поражены также соседние гексы.",hoi5::NewsPriority::critical);
+            // Fictional game effect, not a physical yield calculation.
+            for(int i=0;i<int(tiles.size());++i)if(inside(i)) {
+                const bool centre=i==salvo.target;const double destruction=centre?.85:.40;
+                for(auto& b:tiles[i].buildings)b.health=std::max(0.,b.health-destruction);
+                ensureDemographics();demographics[i].reconcile(tiles[i].population);
+                for(auto& cohort:demographics[i].cohorts)cohort*=centre?.80:.94;
+                tiles[i].population=demographics[i].total();
+                for(auto& battery:strategic.batteries)if(battery.tile==i)battery.health=std::max(0.,battery.health-destruction*1.5);
+                for(auto& battery:air.defense)if(battery.tile==i)battery.health=std::max(0.,battery.health-destruction);
+            }
+            for(auto& unit:divisions)if(unit.combat.strength>0 && inside(unit.r*size+unit.q))
+                applyWarStrengthLoss(unit,strike.order.owner,unit.combat.strength*(unit.r*size+unit.q==salvo.target?.80:.40));
+            for(auto& profile:profiles)profile.population=0.;
+            for(const auto& tile:tiles)if(tile.owner>=0)profiles[tile.owner].population+=tile.population;
+            demographicEconomyDirty=changed=true;
+            addAirVisual(salvo.owner,salvo.target,salvo.target,5,true);
+        } else {
+            salvo.targetObject=strategicObject(strike.order,salvo.target);
+            if(!salvo.targetObject.empty())resolveAirImpact(salvo,changed,true);
+            else addAirVisual(salvo.owner,salvo.target,salvo.target,5,true);
+        }
+        const auto after=measure();
+        double survivingBatteries=0.;for(const auto& b:strategic.batteries)if(inside(b.tile))survivingBatteries+=b.health;
+        strike.buildingDamage+=std::max(0.,before.buildings-after.buildings);
+        strike.civilianLosses+=std::max(0.,before.civilians-after.civilians);
+        strike.troopLosses+=std::max(0,before.soldiers-after.soldiers);
+        if(before.buildings>after.buildings+1e-8 || before.civilians>after.civilians+.1 || before.soldiers>after.soldiers || batteryHealth>survivingBatteries+1e-8)
+            if(std::ranges::find(strike.affectedTargets,salvo.target)==strike.affectedTargets.end())strike.affectedTargets.push_back(salvo.target);
+        return changed;
+    }
+    bool advanceStrategicStrikes(int hours) {
+        if(hours<=0)return false;
+        strategic.hours+=hours;bool changed=false;
+        std::set<int> arrivedBatteries;
+        for(auto& battery:strategic.batteries)if(battery.health>0) {
+            const bool moving=!battery.route.empty();
+            if(battery.tile<0 || battery.tile>=int(tiles.size()) ||
+                (tiles[battery.tile].owner>=0 && !diplomacy.canTransit(battery.owner,tiles[battery.tile].owner)) || defended(battery.tile,battery.owner)) {
+                battery.health=0.;battery.route.clear();continue;
+            }
+            battery.movementHours+=hours;
+            while(!battery.route.empty() && battery.movementHours>=6.) {
+                const int next=battery.route.front();
+                if(!strategicGroundCanEnter(battery.owner,next))break;
+                battery.tile=next;battery.route.pop_front();battery.movementHours-=6.;
+            }
+            if(battery.route.empty()) {battery.movementHours=0.;if(moving)arrivedBatteries.insert(battery.id);}
+        }
+        std::vector<std::pair<hoi5::StrategicOrder,int>> repeats;
+        for(auto& strike:strategic.strikes) {
+            auto& order=strike.order;
+            if(!strike.active()) {
+                if(order.repeat && strategic.hours>=strike.repeatAt) {
+                    auto next=order;--next.maximumVolleys;
+                    if(next.maximumVolleys==1)next.repeat=false;
+                    if(auto error=strategicOrderError(next);error.empty()) {repeats.emplace_back(next,strike.id);}
+                    else strike.reason="Автоудар ожидает: "+error;
+                }
+                continue;
+            }
+            // Revalidate ownership and diplomacy at every phase; no stale queued hits after peace.
+            if(std::ranges::any_of(order.targets,[&](int target){return !strategicTargetValid(order.owner,target);})) {
+                endStrategicStrike(strike,"Цель захвачена или боевые действия прекращены",strike.phase==hoi5::StrikePhase::preparing);continue;
+            }
+            if(strike.phase==hoi5::StrikePhase::preparing) {
+                if(order.platform==hoi5::StrikePlatform::ground) {
+                    auto* battery=missileBattery(order.source);
+                    if(!battery || battery->health<=0) {endStrategicStrike(strike,"Комплекс уничтожен или захвачен вместе с загруженными ракетами");continue;}
+                    strike.current=battery->tile;
+                    if(arrivedBatteries.contains(battery->id))continue;
+                    if(!battery->route.empty()) {
+                        if(battery->movementHours>=24.)endStrategicStrike(strike,"Путь к рубежу пуска перекрыт",true);
+                        continue;
+                    }
+                    if(battery->tile!=order.origin || tiles[order.origin].supply<.25)continue;
+                } else if(order.source<0 || order.source>=int(air.wings.size()) ||
+                    air.wings[order.source].owner!=order.owner || air.wings[order.source].base!=strike.sourceBase || !canUseAirbase(air.wings[order.source])) {
+                    endStrategicStrike(strike,"Авиабаза потеряна или носитель перемещён; подготовленный боезапас потерян");continue;
+                }
+                strike.preparation=std::max(0.,strike.preparation-hours);
+                if(strike.preparation>0)continue;
+                strike.phase=hoi5::StrikePhase::approaching;
+                if(order.platform==hoi5::StrikePlatform::air)continue;
+            }
+            if(strike.phase==hoi5::StrikePhase::approaching) {
+                if(order.platform==hoi5::StrikePlatform::air) {
+                    auto& wing=air.wings[order.source];
+                    if(wing.owner!=order.owner || wing.base!=strike.sourceBase) {endStrategicStrike(strike,"Носитель передан или перебазирован во время вылета");continue;}
+                    const int ready=std::min(strike.survivingCarriers,wing.readyForType(strike.aircraftType));
+                    strike.carrierLosses+=strike.survivingCarriers-ready;strike.survivingCarriers=ready;
+                    if(ready<=0 || !canUseAirbase(wing)) {endStrategicStrike(strike,"Носители потеряны до пуска вместе с боеприпасами");continue;}
+                    // One-hour approach steps prevent six-hour simulation ticks from
+                    // skipping air-defence coverage along a long route.
+                    const double advance=strike.routeProgress<strike.routeDistance || strike.routeProgress==0. ?
+                        std::min(double(hours),std::max(1.,strike.routeDistance-strike.routeProgress)) : 0.;
+                    for(int hour=0;hour<int(std::ceil(advance)) && strike.survivingCarriers>0;++hour) {
+                        strike.routeProgress=std::min(strike.routeDistance,strike.routeProgress+1.);
+                        strike.current=hoi5::airTileBetween(strike.sourceBase,order.origin,size,
+                            strike.routeDistance>0?strike.routeProgress/strike.routeDistance:1.);
+                        const int before=wing.readyForType(strike.aircraftType);
+                        groundAirDefense(wing,strike.current,strike.survivingCarriers,false,strike.aircraftType);
+                        const int lost=std::max(0,before-wing.readyForType(strike.aircraftType));
+                        strike.carrierLosses+=std::min(strike.survivingCarriers,lost);
+                        strike.survivingCarriers=std::max(0,strike.survivingCarriers-lost);
+                        if(strike.survivingCarriers>0)interceptAircraft(order.source,strike.current,strike.survivingCarriers,strike.aircraftType);
+                    }
+                    if(strike.routeDistance==0)strike.routeProgress=.001;
+                    addAirVisual(order.owner,strike.sourceBase,order.origin,strike.aircraftType);
+                    if(strike.survivingCarriers<=0) {endStrategicStrike(strike,"Носители уничтожены до рубежа пуска");continue;}
+                    if(strike.routeProgress<strike.routeDistance || std::ranges::any_of(aircraftInterceptors,[&](const auto& inbound){return inbound.targetWing==order.source;}))continue;
+                    strike.launched=std::min(strike.survivingCarriers,wing.readyForType(strike.aircraftType));
+                    strike.carrierLosses=strike.carrierCount-strike.launched;
+                    wing.cooldown=std::max(wing.cooldown,12.);
+                } else {
+                    auto* battery=missileBattery(order.source);
+                    if(!battery || battery->health<=0){endStrategicStrike(strike,"Комплекс уничтожен до пуска");continue;}
+                    strike.launched=order.count;
+                }
+                if(strike.launched<=0){endStrategicStrike(strike,"Носителей для пуска не осталось");continue;}
+                const auto* weapon=&hoi5::munitions[order.weapon];
+                for(int i=0;i<strike.launched;++i) {
+                    const int target=order.targets[i%order.targets.size()];
+                    const double distance=hoi5::airHexDistance(order.origin,target,size);
+                    hoi5::AirSalvo salvo{order.owner,order.origin,target,order.origin,1,weapon,distance,distance,
+                        hoi5::weaponInterceptability(*weapon,distance),true,-1};
+                    salvo.sourceAircraft=strike.aircraftType;strike.projectiles.push_back(std::move(salvo));
+                }
+                strike.payloadHeld=false;strike.phase=hoi5::StrikePhase::missiles;continue;
+            }
+            if(strike.phase==hoi5::StrikePhase::missiles) {
+                std::erase_if(strike.projectiles,[&](auto& salvo) {
+                    for(auto it=salvo.inbound.begin();it!=salvo.inbound.end();) {
+                        it->remaining-=hours*2.5;
+                        if(it->remaining>0){++it;continue;}
+                        if(diplomacy.hostile(it->owner,salvo.owner))salvo.count-=hoi5::sampleCombatHits(std::min(salvo.count,it->count),it->chance,combatRandom);
+                        it=salvo.inbound.erase(it);
+                    }
+                    for(int hour=0;hour<hours && salvo.count>0 && salvo.remaining>0;++hour) {
+                        salvo.remaining=std::max(0.,salvo.remaining-(salvo.remaining<=1?salvo.weapon->terminal:salvo.weapon->cruise));
+                        salvo.current=hoi5::airTileBetween(salvo.origin,salvo.target,size,1-salvo.remaining/salvo.distance);
+                        resolveGroundSalvoDefense(salvo);if(salvo.count>0)launchFighterInterceptors(salvo);
+                    }
+                    if(salvo.count<=0){++strike.intercepted;return true;}
+                    if(salvo.remaining>0 || !salvo.inbound.empty())return false;
+                    ++strike.arrived;changed|=strategicImpact(strike,salvo);return true;
+                });
+                if(strike.projectiles.empty())endStrategicStrike(strike,strike.affectedTargets.empty()?"Выбранные объекты не повреждены":"Оценка поражения целей завершена");
+            }
+        }
+        for(const auto& [order,parent]:repeats) {
+            const auto error=createStrategicStrike(order,parent);
+            auto previous=std::ranges::find(strategic.strikes,parent,&hoi5::StrategicStrike::id);
+            if(previous!=strategic.strikes.end()) {
+                if(error.empty())previous->order.repeat=false;
+                else previous->reason="Автоудар ожидает: "+error;
+            }
+        }
+        while(strategic.strikes.size()>256) {
+            auto oldest=std::ranges::find_if(strategic.strikes,[](const auto& strike){return !strike.active() && !strike.order.repeat;});
+            if(oldest==strategic.strikes.end())break;strategic.strikes.erase(oldest);
+        }
+        return changed;
+    }
