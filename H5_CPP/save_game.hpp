@@ -7,7 +7,7 @@
 #endif
 // Full world snapshots. Snapshots are little-endian IEEE754, with a checksum before deserialization.
 namespace hoi5::save {
-inline constexpr unsigned formatVersion=7;
+inline constexpr unsigned formatVersion=8;
 struct Info {std::filesystem::path path;std::string version,country;unsigned format{},seed{};int hours{};std::uint64_t length{},checksum{};std::string error;};
 inline std::uint64_t hash(std::string_view bytes) {std::uint64_t result=14695981039346656037ull;for(unsigned char c:bytes){result^=c;result*=1099511628211ull;}return result;}
 inline Info header(std::istream& in,const std::filesystem::path& path) {
@@ -39,7 +39,7 @@ inline World readGame(const std::filesystem::path& path,SimulationClock& clock) 
  std::string bytes(info.length,'\0');input.read(bytes.data(),bytes.size());
  if(!input || input.peek()!=std::char_traits<char>::eof() || hash(bytes)!=info.checksum)throw std::runtime_error("Damaged save file");
  const auto decode=[&](bool legacy) {
- std::stringstream payload(bytes,std::ios::in|std::ios::out|std::ios::binary);Archive archive(payload,true);archive.legacyWorld=legacy;archive.demographicFormat=info.format>=3;archive.strategicFormat=info.format>=4;archive.researchFormat=info.format>=5;archive.vehicleFormat=info.format>=6;archive.exclusiveResearchFormat=info.format>=7;World candidate;SimulationClock candidateClock;archive(candidate,candidateClock);
+ std::stringstream payload(bytes,std::ios::in|std::ios::out|std::ios::binary);Archive archive(payload,true);archive.legacyWorld=legacy;archive.demographicFormat=info.format>=3;archive.strategicFormat=info.format>=4;archive.researchFormat=info.format>=5;archive.vehicleFormat=info.format>=6;archive.exclusiveResearchFormat=info.format>=7;archive.strategyFormat=info.format>=8;World candidate;SimulationClock candidateClock;archive(candidate,candidateClock);
  if(payload.peek()!=std::char_traits<char>::eof() || candidate.size<1 || candidate.size>150 || candidate.tiles.size()!=std::size_t(candidate.size*candidate.size) || candidate.profiles.empty() || candidate.profiles.size()>30 || candidate.controlledCountry<0 || candidate.controlledCountry>=int(candidate.profiles.size()) || candidateClock.speed<1 || candidateClock.speed>5)throw std::runtime_error("Invalid saved world");
  for(auto& d:candidate.divisions)if(!candidate.contains(d.q,d.r)||d.owner<0||d.owner>=int(candidate.profiles.size()))throw std::runtime_error("Invalid saved division");
  if(info.format>=4) {
@@ -104,6 +104,37 @@ inline World readGame(const std::filesystem::path& path,SimulationClock& clock) 
   candidate.ensureDemographics();
  }
  if(info.format<7)candidate.migrateExclusiveResearch();
+ if(info.format>=8) {
+  if(candidate.strategyCampaign.brains.size()>candidate.profiles.size() || candidate.strategyCampaign.agreements.size()>4096 || candidate.strategyCampaign.events.size()>8192 ||
+     candidate.strategyCampaign.cooperationStories.size()>4096 || candidate.strategyCampaign.playerObjectives.size()>128 || candidate.strategyCampaign.knownAgreements.size()>4096)
+   throw std::runtime_error("Invalid saved strategy collections");
+  for(const auto& brain:candidate.strategyCampaign.brains) {
+   if(brain.memories.size()>candidate.profiles.size() || int(brain.plan.kind)<0 || int(brain.plan.kind)>=int(hoi5::StrategicKind::count) ||
+      int(brain.plan.phase)<0 || int(brain.plan.phase)>int(hoi5::StrategicPhase::cancelled) ||
+      !std::isfinite(brain.plan.moneyReserved) || brain.plan.moneyReserved<0 || !std::isfinite(brain.plan.progress))
+    throw std::runtime_error("Invalid saved strategy plan");
+   for(double trait:brain.personality.values)if(!std::isfinite(trait) || trait<0 || trait>1)throw std::runtime_error("Invalid saved personality");
+   for(const auto& support:brain.supportingPlans)if(int(support.kind)<0 || int(support.kind)>=int(hoi5::StrategicKind::count) ||
+       int(support.phase)<0 || int(support.phase)>int(hoi5::StrategicPhase::cancelled) || !std::isfinite(support.moneyReserved) || support.moneyReserved<0)
+    throw std::runtime_error("Invalid saved supporting strategy");
+   for(const auto& [other,memory]:brain.memories) {
+    if(other<0 || other>=int(candidate.profiles.size()) || !std::isfinite(memory.gratitude) || !std::isfinite(memory.grievance) || !std::isfinite(memory.trust))
+     throw std::runtime_error("Invalid saved diplomatic memory");
+   }
+  }
+  for(const auto& agreement:candidate.strategyCampaign.agreements)
+   if(agreement.proposer<0 || agreement.partner<0 || agreement.target<0 || agreement.proposer>=int(candidate.profiles.size()) ||
+      agreement.partner>=int(candidate.profiles.size()) || agreement.target>=int(candidate.profiles.size()) ||
+      !std::isfinite(agreement.budgetLimit) || agreement.budgetLimit<0 || !std::isfinite(agreement.spent) || agreement.spent<0 || agreement.spent>agreement.budgetLimit+1. ||
+      int(agreement.role)<0 || int(agreement.role)>int(hoi5::CooperationRole::finance) ||
+      int(agreement.signal)<0 || int(agreement.signal)>int(hoi5::CooperationSignal::withdrawal) ||
+      int(agreement.strategy)<0 || int(agreement.strategy)>=int(hoi5::StrategicKind::count))throw std::runtime_error("Invalid saved cooperation");
+  for(const auto& [achievement,hour]:candidate.strategyCampaign.achievements)
+   if(achievement<0 || achievement>=int(hoi5::strategicAchievements.size()) || hour<0)throw std::runtime_error("Invalid saved achievement");
+  for(const auto& [tile,objective]:candidate.strategyCampaign.playerObjectives)
+   if(tile<0 || tile>=int(candidate.tiles.size()) || objective.tile!=tile || objective.country<0 || objective.country>=int(candidate.profiles.size()) || objective.created<0)
+    throw std::runtime_error("Invalid saved player objective");
+ }
  candidate.validateResearchVehicles();candidate.ensureResearch();
  candidate.saveBacking=archive.backing;clock=candidateClock;return candidate;
  };

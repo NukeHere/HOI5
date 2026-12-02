@@ -125,6 +125,7 @@ public:
  bool researchFormat=true;
  bool vehicleFormat=true;
  bool exclusiveResearchFormat=true;
+ bool strategyFormat=true;
  std::shared_ptr<Backing> backing=std::make_shared<Backing>();
  Archive(std::iostream& stream,bool reading):stream(stream),reading(reading) {}
  void bytes(void* address,std::size_t count) {

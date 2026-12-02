@@ -12,6 +12,23 @@ inline int checkStrategicStrikes(const std::filesystem::path& directory) {
     };
     const auto order=[](int source){hoi5::StrategicOrder p;p.source=source;p.origin=205;p.targets={209};p.count=4;p.categories=1u<<3;return p;};
     {
+        auto world=scenario();
+        world.tiles[209].buildings[hoi5::industry].area=1.;
+        world.tiles[209].buildings[hoi5::industry].health=1.;
+        check(world.deployMissileBattery(0,205).empty(),"bot test launcher deployment");
+        hoi5::BotSupplyState bot{0,0};
+        world.diplomacy.relation(0,1).war=false;
+        world.planBotStrategicStrike(bot);
+        check(world.strategic.strikes.empty(),"bot never launches at peaceful country");
+        world.diplomacy.relation(0,1).war=true;
+        world.planBotStrategicStrike(bot);
+        check(world.strategic.strikes.size()==1,"bot creates real ground missile operation");
+        check(!world.strategic.strikes.front().order.nuclear,"ordinary operation does not escalate to nuclear");
+        check(hoi5::value(world.stockpiles[0],"tactical_cruise_missile")==39,"bot pays for its missile");
+        world.planBotStrategicStrike(bot);
+        check(world.strategic.strikes.size()==1,"bot cannot duplicate active operation");
+    }
+    {
         for(int origin:{205,225}) {
             int neighbours=0;
             for(int tile=0;tile<400;++tile)if(tile!=origin && hoi5::airHexDistance(origin,tile,20)==1) {
@@ -38,6 +55,20 @@ inline int checkStrategicStrikes(const std::filesystem::path& directory) {
         check(world.createStrategicStrike(plan).empty(),"neutral infrastructure strike can launch");
         for(int i=0;i<15;++i)world.advanceStrategicStrikes(6);
         check(world.strategic.strikes.back().buildingDamage>0,"neutral infrastructure receives actual damage");
+    }
+    {
+        auto world=scenario();world.startBots(918273);world.ensureStrategicBrains();
+        world.tiles[209].buildings[hoi5::industry].area=1.;world.tiles[209].buildings[hoi5::industry].health=1.;
+        for(int tile:world.botGeography.adjacent(209))world.tiles[tile].owner=1;
+        check(world.deployMissileBattery(0,205).empty(),"nuclear bot launcher deployment");
+        auto& brain=world.strategyCampaign.brains[0];brain.plan.id=1;brain.plan.kind=hoi5::StrategicKind::escalation;
+        brain.plan.phase=hoi5::StrategicPhase::executing;
+        hoi5::StrategicStrike incoming;incoming.order.owner=1;incoming.order.nuclear=true;incoming.arrived=1;
+        incoming.affectedTargets={205};incoming.phase=hoi5::StrikePhase::finished;
+        world.strategic.strikes.push_back(incoming);
+        hoi5::BotSupplyState bot{0,0};world.planBotStrategicStrike(bot);
+        check(world.strategic.strikes.size()==2 && world.strategic.strikes.back().order.nuclear,"prepared retaliation must use real nuclear order");
+        check(hoi5::value(world.stockpiles[0],"nuclear_warhead")==3,"retaliation consumes nuclear stock once");
     }
     {
         auto world=scenario();check(world.deployMissileBattery(0,204).empty(),"launcher deployment");auto plan=order(1);

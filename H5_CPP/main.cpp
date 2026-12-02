@@ -32,6 +32,10 @@
 #include "python_seed.hpp"
 #include "ai_supply.hpp"
 #include "ai_air_policy.hpp"
+#include "ai_strategy.hpp"
+#include "ai_finance.hpp"
+#include "ai_strategy_catalog.hpp"
+#include "strategic_journal_panel.hpp"
 
 #include <algorithm>
 #include <array>
@@ -442,6 +446,8 @@ struct World {
     hoi5::AirLayer air;
     std::vector<hoi5::AirSalvo> salvos;
     hoi5::StrategicOperations strategic;
+    hoi5::StrategicCampaign strategyCampaign;
+    std::vector<hoi5::FinanceAudit> financeAudit;
     struct AirVisual {
         int owner, origin, target, type;
         bool impact, loss;
@@ -506,6 +512,7 @@ struct World {
         if(archive.strategicFormat)archive(strategic);
         if(archive.researchFormat)archive(research);
         if(archive.vehicleFormat)archive(vehicleModels,vehicleCountries);
+        if(archive.strategyFormat)archive(strategyCampaign);
     }
 
     World() = default;
@@ -983,6 +990,7 @@ struct World {
         for(int owner=0;owner<int(profiles.size());++owner)for(auto family:{"tank","old_ifv"})
             vehicleTradeOpening[owner][family]=hoi5::value(stockpiles[owner],family);
         capBotExportContracts();
+        capBotImportContracts();
         refreshMarketAccess();
         market.execute(tiles,profiles,stockpiles,capacities,rotation,
             [&](int a,int b) { return diplomacy.tradeAllowed(a,b); },
@@ -999,19 +1007,32 @@ struct World {
                 hoi5::VehicleInventory discarded;
                 auto& buyer=fill.buyer?vehicleCountries[*fill.buyer].stock:discarded;
                 auto& opening=vehicleTradeOpening[*fill.seller][std::string(fill.resource)];
+                if(fill.buyer && *fill.seller==controlledCountry && fill.amount>0 && opening>0)
+                    for(const auto& [model,count]:seller.models)if(count>0) {
+                        const auto* recipe=vehicleModels.find(model);
+                        if(recipe && hoi5::vehicleFamily(recipe->design.kind)==fill.resource)
+                            strategyCampaign.playerEquipmentDeliveries.emplace(*fill.buyer,model);
+                    }
                 hoi5::transferVehicles(vehicleModels,seller,buyer,fill.resource,fill.amount,opening);
                 opening=std::max(0.,opening-fill.amount);
             }
             if((fill.resource=="tank" || fill.resource=="old_ifv") && fill.buyer)
                 vehicleTradeOpening[*fill.buyer][std::string(fill.resource)]+=fill.amount;
             if (fill.buyer) {
+                if(*fill.buyer==controlledCountry && fill.seller && fill.resource=="food" && fill.amount>0 &&
+                    std::string(countryNames[*fill.seller]).find("Бананов")!=std::string::npos) {
+                    ensureStrategicBrains();const auto& memory=strategyCampaign.brains[controlledCountry].memories[*fill.seller];
+                    if(memory.tradeBlockedSince>=0 && botHours-memory.tradeBlockedSince>=2160)awardStrategicAchievement(18);
+                }
                 importMoneySpent[*fill.buyer]+=fill.amount*fill.price;
+                recordFinance(*fill.buyer,hoi5::FinanceKind::imports,-fill.amount*fill.price);
                 quantities[*fill.buyer][1][fill.resource] += fill.amount;
                 botLedger.record(*fill.buyer,hoi5::FlowKind::import,fill.resource,fill.amount,
                     fill.seller ? *fill.seller : -1);
             }
             if (fill.seller) {
                 exportRevenueEarned[*fill.seller]+=fill.amount*fill.price;
+                recordFinance(*fill.seller,hoi5::FinanceKind::exports,fill.amount*fill.price);
                 quantities[*fill.seller][0][fill.resource] += fill.amount;
                 botLedger.record(*fill.seller,hoi5::FlowKind::export_,fill.resource,fill.amount,
                     fill.buyer ? *fill.buyer : -1);
@@ -1071,6 +1092,7 @@ struct World {
 
     std::string performForeignAction(int actor,int target,const hoi5::ForeignActionInfo& action,double amount = 0.,
                                      bool bot = false) {
+        if(actor<0 || target<0 || actor>=int(profiles.size()) || target>=int(profiles.size()))return "Неизвестная страна";
         if ((action.action == hoi5::ForeignAction::aid || action.action == hoi5::ForeignAction::loan) &&
             (!std::ranges::any_of(tiles,[&](const auto& tile) { return tile.owner == actor; }) ||
              !std::ranges::any_of(tiles,[&](const auto& tile) { return tile.owner == target; })))
@@ -1080,8 +1102,52 @@ struct World {
             return "Выберите доступную армию до 20 дивизий";
         if (!allianceWarParticipantsPresent({actor,target,diplomacy.day,action.action,amount}))
             return "Одна из стран больше не контролирует территорию";
+        const double financialCost=action.action==hoi5::ForeignAction::aid?amount:action.money;
+        const bool fiscalGate=bot && actor!=controlledCountry && !hoi5::legacyBotFinance() && fiscalBot(actor);
+        const auto feeKey=std::pair{hoi5::ForeignAction::mission,actor};
+        if(fiscalGate && action.capital>0.) {
+            const auto& policy=diplomacy.countries[actor];
+            const bool domesticCrisis=policy.unrest>=.4 || policy.support<.55 || profiles[actor].budget<0.;
+            const bool discretionary=action.action==hoi5::ForeignAction::mission || action.action==hoi5::ForeignAction::alliance ||
+                action.action==hoi5::ForeignAction::justify || action.action==hoi5::ForeignAction::transit || action.action==hoi5::ForeignAction::nonaggression;
+            if(domesticCrisis && discretionary && policy.capital-action.capital<10.)return "Политический капитал сохранён для внутреннего кризиса";
+        }
+        if(fiscalGate && financialCost>0.) {
+            const auto envelope=botFiscalEnvelope(actor);
+            const double protectedCash=envelope.reserve*(action.money>0?2.:1.);
+            if(financialCost>std::max(0.,profiles[actor].budget-protectedCash))return "Сохраняется резерв текущих расходов";
+            if(envelope.coreBalance<=0 && profiles[actor].budget<envelope.reserve*4.+financialCost)return "Сначала нужно закрыть дефицит бюджета";
+            if(action.money>0) {
+                const auto paid=diplomacy.countries[actor].cooldowns.find(feeKey);
+                if(paid!=diplomacy.countries[actor].cooldowns.end() && paid->second>diplomacy.day)return "Месячный лимит платной дипломатии исчерпан";
+            }
+        }
+        ensureStrategicBrains();
+        bool strategicPeacefulBefore=false,strategicFriendlyBefore=false;
+        if(action.action==hoi5::ForeignAction::war || action.action==hoi5::ForeignAction::justify) {
+            strategicPeacefulBefore=!botAtWar(actor) && botHours-strategyCampaign.brains[actor].peaceSince>=43800;
+            strategicFriendlyBefore=true;
+            for(int other=0;other<int(profiles.size());++other)if(other!=actor && std::ranges::any_of(tiles,[&](const auto& tile){return tile.owner==other;})) {
+                const auto& opinions=diplomacy.relation(actor,other).opinion;
+                const auto opinion=opinions.find(actor);
+                if(opinion==opinions.end() || opinion->second<80.)strategicFriendlyBefore=false;
+            }
+        }
         const auto error = diplomacy.act(actor,target,action,profiles,amount,bot);
         if (!error.empty()) return error;
+        if(financialCost>0.) {
+            recordFinance(actor,hoi5::FinanceKind::diplomacyFees,-financialCost);
+            if(action.action==hoi5::ForeignAction::aid)recordFinance(target,hoi5::FinanceKind::diplomacyFees,financialCost);
+            if(fiscalGate && action.money>0)diplomacy.countries[actor].cooldowns[feeKey]=diplomacy.day+30;
+        }
+        if(action.action==hoi5::ForeignAction::justify || action.action==hoi5::ForeignAction::war) {
+            auto& history=strategyCampaign.brains[actor];
+            if(action.action==hoi5::ForeignAction::justify || history.aggressionHour<0 || botHours-history.aggressionHour>8760) {
+                history.peacefulBeforeAggression=strategicPeacefulBefore;history.friendlyBeforeAggression=strategicFriendlyBefore;
+                history.aggressionHour=botHours;
+            }
+        }
+        recordStrategicAction(actor,target,action.action,amount);
         using A = hoi5::ForeignAction;
         using P = hoi5::NewsPriority;
         const std::string source(countryNames[actor]), destination(countryNames[target]);
@@ -1199,6 +1265,9 @@ struct World {
         }
         if (best == armies.end()) return false;
         if (dispatch) {
+            ensureStrategicBrains();
+            auto& memory=strategyCampaign.brains[recipient].memories[sender];memory.militaryHelpHour=botHours;
+            if(botCapitalThreatened(recipient)) {memory.capitalRescueHour=botHours;memory.capitalRescueTile=site;}
             for (int index : expedition) {
                 auto& unit = divisions[index];
                 detachDivisionFromBattle(index);
@@ -1518,6 +1587,7 @@ struct World {
                     fear += (desired-fear)*.12;
                 }
             }
+            checkpointFinance(hoi5::FinanceKind::other);
             diplomacy.serviceLoans(current,profiles,[&](const auto& loan,bool arrears,bool repaid) {
                 const std::string lender(countryNames[loan.lender]), borrower(countryNames[loan.borrower]);
                 news.alert(current,loan.borrower,borrower,"loan_arrears:"+std::to_string(loan.lender),arrears,
@@ -1528,6 +1598,7 @@ struct World {
                     "Расчёты между "+lender+" и "+borrower+" по кредиту завершены.",
                     hoi5::NewsPriority::regular,loan.lender,loan.borrower);
             });
+            checkpointFinance(hoi5::FinanceKind::loansPolitics);
             for (const auto& [pair,relation] : diplomacy.relations) {
                 if (relation.truceUntil != current) continue;
                 const auto [a,b] = pair;
@@ -1580,6 +1651,7 @@ struct World {
             if (midnight && production.size() == profiles.size() && stockpiles.size() == profiles.size())
                 refreshLivingConditions();
             const auto expired = diplomacy.fundPrograms(step,profiles);
+            checkpointFinance(hoi5::FinanceKind::programs);
             hours -= step;
             politicsHours += step;
             if (midnight) {
@@ -1608,6 +1680,7 @@ struct World {
         if (suppression) suppression->organization = std::max(0.,suppression->organization-10.);
         if (severity == 3) {
             profiles[owner].budget -= 1000000.;
+            recordFinance(owner,hoi5::FinanceKind::unrest,-1000000.);
             if (choice == 1 || choice == 2) {
                 for (auto& tile : tiles) if (tile.owner == owner) tile.population *= .999;
                 profiles[owner].population *= .999;
@@ -1871,6 +1944,7 @@ struct World {
     }
     bool controlCountry(int country) {
         if (country < 0 || country >= int(profiles.size())) return false;
+        if(country!=controlledCountry)strategyCampaign.achievementsEnabled=false;
         controlledCountry = country;
         refreshControlledSummary();
         updateStatus();
@@ -2099,7 +2173,7 @@ struct World {
         return forecast;
     }
 
-    void replenish(Division& unit,int hours) {
+    void replenish(Division& unit,int hours,hoi5::DebugProfiler* debug=nullptr) {
         if (hours <= 0) return;
         ensureDemographics();
         unit.lastSupplyRatio = supplyRatio(unit);
@@ -2118,7 +2192,7 @@ struct World {
             stock[key] -= used;
             held += used;
         }
-        refitVehicleEquipment(unit,hours);
+        {hoi5::DebugMeasure refitTiming(debug,"server_vehicle_refit");refitVehicleEquipment(unit,hours);}
         const double maximum = std::max(1.,unit.design->combat.strength);
         const int maxManpower = std::max(1,unit.design->manpower);
         const double missingStrength = std::max(0.,maximum-unit.combat.strength);
@@ -2991,6 +3065,9 @@ struct World {
             auto& member = divisions[participant];
             member.postBattleRoute.clear();
             if (attacking) {
+                if(member.owner==controlledCountry && member.owner>=0 && member.owner<int(profiles.size())) {
+                    ensureStrategicBrains();strategyCampaign.brains[member.owner].lastOffensiveHour=botHours;
+                }
                 const auto step = std::ranges::find(member.route,target);
                 if (step != member.route.end())
                     member.postBattleRoute.assign(std::next(step),member.route.end());
@@ -3030,6 +3107,10 @@ struct World {
         // not just the equipment listed in DIVISION_EQUIPMENT_LOSS_KEYS.
         const auto before = unit.supplies;
         unit.loseStrength(damage,equipmentMultiplier);
+        if(unit.combat.strength<=0 && enemy==controlledCountry) {
+            for(const auto& [index,discovered]:strategyCampaign.discoveredReserves)
+                if(index>=0 && index<int(divisions.size()) && &divisions[index]==&unit)awardStrategicAchievement(20);
+        }
         if (salvo) applyAirEquipmentLosses(*salvo,unit,damage);
         losses.people += people-unit.manpower;
         for (const auto& [key,amount] : before) {
@@ -3086,6 +3167,15 @@ struct World {
         auto& tile = tiles[index];
         const int previous = tile.owner;
         if (previous == country) return;
+        if(previous>=0 && country>=0 && previous<int(profiles.size()) && country<int(profiles.size()))observePlayerObjectiveCapture(index,previous,country);
+        if(previous>=0 && country>=0 && previous<int(profiles.size()) && country<int(profiles.size()) && diplomacy.hostile(previous,country)) {
+            ensureStrategicBrains();
+            auto& memory=strategyCampaign.brains[previous].memories[country];
+            if(memory.lostRegion<0 || (previous<int(capitals.size()) && index==capitals[previous])) {
+                memory.lostRegion=index;memory.lostSince=botHours;memory.recoveredSince=-1;
+            }
+            memory.grievance=std::min(1.,memory.grievance+.01);
+        }
         air.transferTile(index,previous,country);
         std::erase_if(helipadProjects,[&](const auto& project) {
             return project.tile == index && project.owner != country;
@@ -4549,7 +4639,7 @@ struct World {
         return infrastructureChanged;
     }
 
-    bool updateDivisions(int hours) {
+    bool updateDivisions(int hours,hoi5::DebugProfiler* debug=nullptr) {
         if (hours <= 0) return false;
         bool ownershipChanged = false;
         for (int index = 0; index < int(divisions.size()); ++index) {
@@ -4572,7 +4662,7 @@ struct World {
                 retreatOrCapture(unit,unit.r*size+unit.q,here);
                 if (unit.combat.strength <= 0) continue;
             }
-            replenish(unit,hours);
+            {hoi5::DebugMeasure replenishTiming(debug,"server_replenish");replenish(unit,hours,debug);}
             if (unit.battle >= 0) {
                 if (battles.contains(unit.battle)) continue;
                 unit.battle = -1;
@@ -4998,6 +5088,15 @@ struct World {
         for (auto& [score,choice] : options) {
             const auto course = choice.first;
             score += bot.courseBias[std::size_t(course)];
+            if(bot.owner<int(strategyCampaign.brains.size())) {
+                const auto& p=strategyCampaign.brains[bot.owner].personality;
+                using T=hoi5::StrategicTrait;
+                if(p.initialized) {
+                    if(course==Course::warPreparation)score+=18.*(p[T::aggression]-.5)+12.*(p[T::expansion]-.5)-12.*(p[T::survival]-.5);
+                    if(course==Course::deterrence)score+=16.*(p[T::survival]-.5);
+                    if(course==Course::development)score+=12.*(p[T::autonomy]-.5)+8.*(p[T::patience]-.5);
+                }
+            }
             if (botDifficulty(bot.owner) >= 2) {
                 using Personality = hoi5::BotPersonality;
                 if (bot.personality == Personality::cautious && course == Course::deterrence) score += 8.;
@@ -5206,7 +5305,7 @@ struct World {
     std::optional<hoi5::BotSupplyChoice> planBotSupply(const hoi5::BotSupplyState& bot,int spec) const {
         const double buildPower=hoi5::Construction::buildPower(tiles,bot.owner,profiles[bot.owner]);
         if(buildPower<=0) return {};
-        const double availableMoney=std::max(0.,profiles[bot.owner].budget-5e6)+botRecoveryCredit(bot.owner);
+        const double availableMoney=std::max(0.,profiles[bot.owner].budget-5e6)+botInvestmentCredit(bot.owner);
         const bool atWar=botAtWar(bot.owner);
         std::map<double,double> depotFactors;
         std::vector<int> occupied(tiles.size());
@@ -5372,7 +5471,7 @@ struct World {
         const double costFactor=factor*std::max(.05,profiles[bot.owner].buildEfficiency);
         project.money=data.money*costFactor;project.resources=data.resources;
         for(auto& [key,amount]:project.resources) amount*=costFactor;
-        if (project.money > std::max(0.,profiles[bot.owner].budget-5000000.)+botRecoveryCredit(bot.owner)) {
+        if (project.money > std::max(0.,profiles[bot.owner].budget-5000000.)+botInvestmentCredit(bot.owner)) {
             queue.pop_back();
             return false;
         }
@@ -5393,6 +5492,10 @@ struct World {
         const int owner = bot.owner;
         const double balance = taxedTreasury(owner).balance()+bot.tradeBalance;
         double money = std::max(0.,profiles[owner].budget-std::max(5000000.,-balance));
+        if(owner<int(strategyCampaign.brains.size()) && !botAtWar(owner)) {
+            const auto& plan=strategyCampaign.brains[owner].plan;
+            if(plan.id && plan.active())money-=std::min(plan.moneyReserved,std::max(0.,profiles[owner].budget));
+        }
         int active = 0;
         for (const auto& project : construction.queues[owner]) {
             if (project.paused) continue;
@@ -5407,6 +5510,7 @@ struct World {
         // Current exports can be liquidation of finite stocks: do not pledge them to permanent payroll.
         double available=flows.operatingBalance()-flows.debtService-flows.politicalPrograms+std::min(bot.tradeBalance,bot.sustainableExportIncome-bot.recurringImportCost)-
             std::max(100000.,(flows.population+flows.companies)*.10);
+        if(!hoi5::legacyBotFinance())available=botCoreBalance(bot)-std::max(100000.,(flows.population+flows.companies)*.10);
         for(const auto& unit:divisions) if(unit.owner==owner && unit.combat.strength>0)
             available-=std::max(0,unit.design->manpower-unit.manpower)*8.;
         for(const auto& project:training) if(project.country==owner)
@@ -5424,13 +5528,24 @@ struct World {
 
     void reviewBotStandingCosts(hoi5::BotSupplyState& bot) {
         const int owner=bot.owner;
-        if(botAtWar(owner) || botHours<bot.nextFiscalReview) return;
+        if((hoi5::legacyBotFinance() && botAtWar(owner)) || botHours<bot.nextFiscalReview) return;
         bot.nextFiscalReview=botHours+168;
         const auto flows=taxedTreasury(owner);
-        double recurring=flows.operatingBalance()-flows.debtService+bot.sustainableExportIncome-bot.recurringImportCost;
-        for(double duration:diplomacy.countries[owner].programHours) if(duration<0) recurring-=hoi5::Diplomacy::monthlySupportCost;
+        double recurring=hoi5::legacyBotFinance()?flows.operatingBalance()-flows.debtService+bot.sustainableExportIncome-bot.recurringImportCost:
+            botCoreBalance(bot);
+        if(hoi5::legacyBotFinance())for(double duration:diplomacy.countries[owner].programHours) if(duration<0) recurring-=hoi5::Diplomacy::monthlySupportCost;
         const double margin=std::max(100000.,(flows.population+flows.companies)*.10);
         if(recurring>=margin || profiles[owner].budget>std::max(15e6,-recurring*12.)) return;
+        if(!hoi5::legacyBotFinance()) {
+            const auto& policy=diplomacy.countries[owner];
+            for(int group:{2,1,0}) {
+                if(policy.taxReady[group]>diplomacy.day || policy.taxes[group]>=2 ||
+                    (group==0 && (policy.support<.55 || policy.factionRadicalization[1]>=.5)))continue;
+                if(policy.capital<2.)break;
+                if(changeTax(owner,group,1).empty())return;
+            }
+        }
+        if(botAtWar(owner))return;
         // Cancel future payroll before touching the standing force.
         for(std::size_t i=training.size();i>0;--i) if(training[i-1].country==owner) {cancelTraining(i-1);return;}
         // The existing aircraft-transfer API returns the very same airframes to reserve.
@@ -5530,6 +5645,22 @@ struct World {
         for (const auto& project : training)
             if (project.country == owner) add(trainingDesign(project.type));
         if (extraType >= 0) add(trainingDesign(extraType));
+        if(owner<int(strategyCampaign.brains.size())) {
+            const auto& brain=strategyCampaign.brains[owner];
+            if(brain.plan.id && brain.plan.active()) {
+                using K=hoi5::StrategicKind;
+                if(brain.plan.kind==K::militaryIndustryStrike || brain.plan.kind==K::escalation || brain.plan.kind==K::jointDeterrence) {
+                    const bool deployed=std::ranges::any_of(strategic.batteries,[&](const auto& battery){return battery.owner==owner && battery.health>0;});
+                    reserve["missile_launcher"]=std::max(hoi5::value(reserve,"missile_launcher"),deployed?0.:1.);
+                    reserve["tactical_cruise_missile"]=std::max(hoi5::value(reserve,"tactical_cruise_missile"),4.);
+                    reserve["small_ballistic_missile"]=std::max(hoi5::value(reserve,"small_ballistic_missile"),2.);
+                    if(brain.plan.kind==K::escalation) {
+                        reserve["heavy_strategic_missile"]=std::max(hoi5::value(reserve,"heavy_strategic_missile"),1.);
+                        reserve["nuclear_warhead"]=std::max(hoi5::value(reserve,"nuclear_warhead"),1.);
+                    }
+                }
+            }
+        }
         if (preparing) for (const auto& unit : air.defense) {
             if (unit.owner != owner) continue;
             const auto& type = hoi5::defenseClasses[unit.type];
@@ -6506,7 +6637,7 @@ struct World {
         for (const auto& project : construction.queues[owner]) {
             if (project.paused) continue;
             if (++activeProjects > 3) break;
-            if (!project.paid && std::max(0.,profiles[owner].budget)+botRecoveryCredit(owner) < project.money) continue;
+            if (!project.paid && std::max(0.,profiles[owner].budget)+botInvestmentCredit(owner) < project.money) continue;
             for (const auto& [key,amount] : project.resources)
                 constructionDemand[key] += std::max(0.,amount-hoi5::value(project.resourcesSpent,key));
         }
@@ -6872,7 +7003,7 @@ struct World {
         });
         const auto building = hoi5::constructionSpecs[spec].building;
         const double credit = building == hoi5::farms || building == hoi5::industry || building == hoi5::refinery ?
-            botRecoveryCredit(owner) : 0.;
+            botInvestmentCredit(owner) : 0.;
         if (project.money > availableMoney+credit) {
             queue.pop_back();
             return false;
@@ -7091,8 +7222,8 @@ struct World {
         const auto fiscal = taxedTreasury(bot.owner);
         const double cost = hoi5::Diplomacy::monthlySupportCost;
         const double available = botAvailableMoney(bot);
-        const double recurring = fiscal.operatingBalance()-fiscal.debtService-fiscal.politicalPrograms+
-            bot.sustainableExportIncome-bot.recurringImportCost;
+        const double recurring = hoi5::legacyBotFinance()?fiscal.operatingBalance()-fiscal.debtService-fiscal.politicalPrograms+
+            bot.sustainableExportIncome-bot.recurringImportCost:botCoreBalance(bot);
         // Keep construction and operating reserves. A finite relief program may use
         // at most 5% of spare savings per month when recurring income is insufficient.
         return available >= 5*cost && (recurring >= cost ||
@@ -7365,8 +7496,9 @@ struct World {
             addBotTask(bot,support);
         }
         const auto fiscal=taxedTreasury(owner);
-        double recurring=fiscal.operatingBalance()-fiscal.debtService+bot.sustainableExportIncome-bot.recurringImportCost;
-        for(double duration:policy.programHours) if(duration<0) recurring-=hoi5::Diplomacy::monthlySupportCost;
+        double recurring=hoi5::legacyBotFinance()?fiscal.operatingBalance()-fiscal.debtService+bot.sustainableExportIncome-bot.recurringImportCost:
+            botCoreBalance(bot);
+        if(hoi5::legacyBotFinance())for(double duration:policy.programHours) if(duration<0) recurring-=hoi5::Diplomacy::monthlySupportCost;
         // Imports for development may intentionally draw down savings; they do not justify permanent punitive taxes.
         if (recurring < 0) {
             for (int group : {2,1,0}) {
@@ -7375,7 +7507,7 @@ struct World {
                 hoi5::BotTask tax{hoi5::BotTask::Kind::tax,botHours};tax.targetCountry=group;
                 addBotTask(bot,tax);break;
             }
-        } else {
+        } else if(hoi5::legacyBotFinance() || profiles[owner].budget>=std::max(15e6,botFiscalEnvelope(owner).reserve*2.)) {
             const double buffer=std::max(100000.,(fiscal.population+fiscal.companies)*.10);
             for(int group:{0,1,2}) {
                 if(policy.taxReady[group]>diplomacy.day || policy.taxes[group]<=0) continue;
@@ -8078,11 +8210,15 @@ struct World {
         if (botDifficulty(bot.owner) < 3) return;
         auto& plan = bot.frontPlan;
         const int owner = bot.owner;
+        int opponent=plan.enemy;
+        if(opponent<0)for(int other=0;other<int(profiles.size());++other)
+            if(diplomacy.hostile(owner,other)){opponent=other;break;}
+        if(opponent<0)return;
         const auto position = [&](const Division& unit) { return unit.r*size+unit.q; };
         const auto distance = [&](int from,int to) { return hoi5::airHexDistance(from,to,size); };
         const auto pressure = [&](int tile) {
             return std::ranges::count_if(divisions,[&](const auto& unit) {
-                return unit.owner == 0 && unit.combat.strength > 0. && distance(position(unit),tile) <= 2;
+                return unit.owner == opponent && unit.combat.strength > 0. && distance(position(unit),tile) <= 2;
             });
         };
         const auto available = [&](int index) {
@@ -8095,10 +8231,14 @@ struct World {
             if (spotted || botHours >= plan.expires || !diplomacy.hostile(owner,plan.enemy) ||
                 plan.reserve < 0 || plan.reserve >= int(divisions.size()) || !available(plan.reserve) ||
                 tiles[plan.staging].owner != owner || botCapitalThreatened(owner)) {
-                if (spotted && diplomacy.hostile(owner,0))
+                if(spotted && opponent==controlledCountry && plan.reserve>=0 && plan.reserve<int(divisions.size())) {
+                    strategyCampaign.discoveredReserves[plan.reserve]={owner,botHours};
+                    recordStrategicDisruption(owner,hoi5::StrategicKind::diversion);
+                }
+                if (spotted && diplomacy.hostile(owner,opponent))
                     news.report(diplomacy.day,"diversion_detected","Обнаружен резерв противника",
                         std::string(countryNames[owner])+" свернула подготовку обходного удара.",
-                        hoi5::NewsPriority::important,0);
+                        hoi5::NewsPriority::important,opponent);
                 plan = {};
                 return;
             }
@@ -8116,14 +8256,14 @@ struct World {
             if (reserve.route.empty() && !ready) orders.push_back({plan.reserve,plan.staging});
             return;
         }
-        if (botHours < bot.nextFrontPlan || !diplomacy.hostile(owner,0) || botCapitalThreatened(owner)) return;
+        if (botHours < bot.nextFrontPlan || !diplomacy.hostile(owner,opponent) || botCapitalThreatened(owner)) return;
         bot.nextFrontPlan = botHours+(bot.personality == hoi5::BotPersonality::opportunist ? 168 : 240);
         if (bot.hexAssignments.size() < 5) return;
         int diversion = bot.offensiveFocus;
         if (diversion < 0 || tiles[diversion].owner != owner || pressure(diversion) == 0) return;
         const auto nearbyPlayerLand = [&](int tile) {
             return std::ranges::any_of(botGeography.adjacent(tile),[&](int neighbor) {
-                return tiles[neighbor].owner == 0 && !airDefenseWater(neighbor);
+                return tiles[neighbor].owner == opponent && !airDefenseWater(neighbor);
             });
         };
         if (!nearbyPlayerLand(diversion)) return;
@@ -8142,7 +8282,7 @@ struct World {
                     const double score = tiles[rear].supply+strategicLandValue(post)*.2+1./(1+route.size());
                     if (score <= best) continue;
                     best = score;
-                    plan = {0,diversion,rear,post,index,botHours+96,int(pressure(diversion))};
+                    plan = {opponent,diversion,rear,post,index,botHours+96,int(pressure(diversion))};
                 }
             }
         }
@@ -8300,6 +8440,11 @@ struct World {
             for (const int target : targets) nearest = std::min(nearest,distance(candidate,target));
             const auto score = std::tuple{region.importance/(1+nearest),region.base,key(region.anchor)};
             if (anchor < 0 || score > best) { anchor = candidate; best = score; }
+        }
+        if(bot.owner>=0 && bot.owner<int(strategyCampaign.brains.size())) {
+            const auto& plan=strategyCampaign.brains[bot.owner].plan;
+            if(plan.active() && plan.target==enemy && plan.region>=0 && plan.region<int(tiles.size()) &&
+                tiles[plan.region].owner==enemy && reachable[plan.region]>=0)anchor=plan.region;
         }
         if (anchor < 0) return empty;
         const auto distances = flood({anchor});
@@ -8548,9 +8693,23 @@ struct World {
     }
 
     bool botEmergencySupport(hoi5::BotSupplyState& bot) {
+        if(bot.owner<0 || bot.owner>=int(profiles.size()))return false;
         const int difficulty = botDifficulty(bot.owner);
-        if (difficulty <= 0 || diplomacy.day < bot.nextEmergencyDay) return false;
+        if (difficulty <= 0) return false;
         const int owner = bot.owner;
+        if(!hoi5::legacyBotFinance() && difficulty==3 && profiles[owner].budget<0.) {
+            const auto flows=taxedTreasury(owner);
+            const double runway=std::max(5e6,2.*(flows.expenses()+bot.recurringImportCost+botExpectedUnrestCost(owner)));
+            const double relief=runway-profiles[owner].budget;
+            profiles[owner].budget+=relief;
+            ensureStrategicBrains();auto& brain=strategyCampaign.brains[owner];
+            ++brain.emergencyUses;brain.emergencyKinds|=2u;++brain.emergencyKindCounts[1];brain.emergencyMoney+=relief;
+            recordFinance(owner,hoi5::FinanceKind::impossible,relief);
+            strategyCampaign.record({botHours,owner,-1,brain.plan.id,201,hoi5::StrategicReason::emergency,relief});
+            // Financial solvency must not wait for a military-aid cooldown or safe deployment site.
+            return true;
+        }
+        if(diplomacy.day < bot.nextEmergencyDay)return false;
         const int capital = capitals[owner];
         if (!safeTrainingSite(owner,capital)) return false;
         auto& budget = profiles[owner].budget;
@@ -8562,6 +8721,8 @@ struct World {
         const int liveDivisions = std::ranges::count_if(divisions,[&](const auto& unit) {
             return unit.owner == owner && unit.combat.strength > 0.;
         });
+        const unsigned emergencyKind=atWar && liveDivisions<=2 && difficulty>=2?1u:budget<0.?2u:4u;
+        const double budgetBefore=budget;
         if (atWar && liveDivisions <= 2 && difficulty >= 2) {
             const auto& design = trainingDesign(0);
             ensureDemographics();
@@ -8597,6 +8758,13 @@ struct World {
         } else return false;
         constexpr std::array cooldown{0,180,90,30};
         bot.nextEmergencyDay = diplomacy.day+cooldown[std::min(difficulty,3)];
+        ensureStrategicBrains();
+        auto& emergencyBrain=strategyCampaign.brains[owner];++emergencyBrain.emergencyUses;
+        emergencyBrain.emergencyKinds|=emergencyKind;
+        ++emergencyBrain.emergencyKindCounts[emergencyKind==1u?0:emergencyKind==2u?1:2];
+        const double relief=budget-budgetBefore;emergencyBrain.emergencyMoney+=relief;
+        if(relief)recordFinance(owner,difficulty==1?hoi5::FinanceKind::loansPolitics:hoi5::FinanceKind::impossible,relief);
+        strategyCampaign.record({botHours,owner,-1,emergencyBrain.plan.id,201,hoi5::StrategicReason::emergency,relief});
         return true;
     }
 
@@ -8604,6 +8772,7 @@ struct World {
         if (supplyBots.empty()) return;
         hoi5::DebugMeasure total(debug,"ai_total");
         botHours += hours;
+        if(botHours%24==0)observeControlledStrategicHistory();
         const int spec = std::ranges::find(hoi5::constructionSpecs,hoi5::supplyDepot,
             &hoi5::ConstructionSpec::building)-std::begin(hoi5::constructionSpecs);
         const int fortSpec = std::ranges::find(hoi5::constructionSpecs,hoi5::fortification,
@@ -8632,6 +8801,7 @@ struct World {
             }
             if (runDaily) {
                 ++bot.dailyPlansRun;
+                {hoi5::DebugMeasure strategicTiming(debug,"ai_strategy");updateStrategicBrain(bot);}
                 std::set<int> present;
                 for (const auto& unit : divisions) if (unit.owner == bot.owner && unit.combat.strength > 0) {
                     const int tile = unit.r*size+unit.q;
@@ -8648,14 +8818,19 @@ struct World {
                     const double payment = std::min(bot.emergencyDebt,budget-10000000.);
                     bot.emergencyDebt -= payment;
                     budget -= payment;
+                    recordFinance(bot.owner,hoi5::FinanceKind::loansPolitics,-payment);
                 }
                 reviewBotStandingCosts(bot);
                 botEmergencySupport(bot);
                 supportBotCoalition(bot);
                 {
                     hoi5::DebugMeasure regions(debug,"ai_regions");
-                    bot.regions = botGeography.profiles(tiles,bot.owner,capitals[bot.owner],
-                        [&](int tile) { return airDefenseWater(tile); });
+                    auto& regionBrain=strategyCampaign.brains[bot.owner];
+                    if(bot.regions.empty() || bot.urgent || botHours>=regionBrain.nextRegionReview) {
+                        bot.regions = botGeography.profiles(tiles,bot.owner,capitals[bot.owner],
+                            [&](int tile) { return airDefenseWater(tile); });
+                        regionBrain.nextRegionReview=botHours+(botAtWar(bot.owner)?24:72);
+                    }
                     updateBotRegionalMilitary(bot);
                     sampleBotMilitary(bot,bot.owner);
                 }
@@ -8709,6 +8884,7 @@ struct World {
                 {
                     hoi5::DebugMeasure diplomacyTiming(debug,"ai_diplomacy_planning");
                     scheduleBotDiplomacy(bot);
+                    planBotStrategicStrike(bot);
                 }
                 bot.nextDaily = botHours+24;
             }
@@ -8788,7 +8964,8 @@ struct World {
                 }
             }
         }
-        for (const auto& movement : movements) applyBotMovement(movement);
+        {hoi5::DebugMeasure movementTiming(debug,"ai_movement_execution");for (const auto& movement : movements) applyBotMovement(movement);}
+        {hoi5::DebugMeasure ordersTiming(debug,"ai_order_execution");
         for (const auto& [bot,task] : orders) {
             if (task->kind == Task::Kind::supply)
                 task->status = applyBotSupply(*bot,*task,spec) ? Status::executing : Status::blocked;
@@ -8823,6 +9000,7 @@ struct World {
                 if (task->status == Status::waitingMarket) task->marketTick = botMarketTick;
             }
         }
+        }
         if (!botBalanceRefresh.empty() && botHours>=nextBotBalanceRefresh) {
             hoi5::DebugMeasure timing(debug,"ai_economy_planning");
             nextBotBalanceRefresh=botHours+24;
@@ -8848,7 +9026,7 @@ struct World {
         const hoi5::ConstructionProject* chosen=nullptr;double best=-1.;int count=0;
         for(const auto& project:queue) {
             if(project.paused) continue;if(++count>active) break;
-            if(tiles[project.tile].owner!=owner || (!project.paid && project.money>std::max(0.,profiles[owner].budget)+botRecoveryCredit(owner))) continue;
+            if(tiles[project.tile].owner!=owner || (!project.paid && project.money>std::max(0.,profiles[owner].budget)+botInvestmentCredit(owner))) continue;
             const auto kind=hoi5::constructionSpecs[project.spec].building;
             const double score=kind==hoi5::industry || kind==hoi5::refinery?5.:kind==hoi5::farms?4.:kind==hoi5::supplyDepot?3.:2.;
             const auto next=hoi5::Construction::projectNeeds(project,hoi5::Construction::progressDelta(project,
@@ -8875,14 +9053,20 @@ struct World {
             return;
         }
         using Clock = hoi5::DebugProfiler::Clock;
+        checkpointFinance(hoi5::FinanceKind::other);
         ensureResearch();
         bool researchFinished=false;
         if(politicsHours==0)researchFinished=planResearchBots();
         for(std::size_t i=0;i<profiles.size();++i) {
-            const auto before=research[i].completed.size();research[i].advance(hours,profiles[i].budget);
+            const auto before=research[i].completed.size();
+            if(!hoi5::legacyBotFinance() && int(i)!=controlledCountry && fiscalBot(int(i))) {
+                double funded=std::min(std::max(0.,profiles[i].budget),botFiscalEnvelope(int(i)).research*hours/720.);
+                const double opening=funded;research[i].advance(hours,funded);profiles[i].budget-=opening-funded;
+            }else research[i].advance(hours,profiles[i].budget);
             researchFinished|=before!=research[i].completed.size();
         }
         if(researchFinished) {planResearchBots();rebuildEconomy();}
+        checkpointFinance(hoi5::FinanceKind::research);
         const auto countriesBeforePolitics = profiles.size();
         if (marketRotation && !stockpiles.empty()) {
             hoi5::DebugMeasure timing(debug,"server_market");
@@ -8897,7 +9081,13 @@ struct World {
                 const int moved=int(std::min(std::max(0.,available),double(std::max(0,24-air.reserves[country][type]))));
                 available-=moved;air.reserves[country][type]+=moved;
             }
-            profiles[country].budget+=taxedTreasury(int(country)).operatingBalance()*hours/720.;
+            const auto flows=taxedTreasury(int(country));const double fraction=hours/720.;
+            profiles[country].budget+=flows.operatingBalance()*fraction;
+            recordFinance(int(country),hoi5::FinanceKind::taxes,(flows.population+flows.companies)*fraction);
+            recordFinance(int(country),hoi5::FinanceKind::government,-flows.government*fraction);
+            recordFinance(int(country),hoi5::FinanceKind::social,-flows.social*fraction);
+            recordFinance(int(country),hoi5::FinanceKind::infrastructure,-flows.infrastructure*fraction);
+            recordFinance(int(country),hoi5::FinanceKind::army,-flows.army*fraction);
         }
         if(debug) debug->record("server_economy",economyStart);
         hoi5::traceSimulation("productionStart");
@@ -8914,7 +9104,10 @@ struct World {
         foodDeliveryTotals.resize(profiles.size());
         for(std::size_t country=0;country<computed.size();++country) {
             auto& step=computed[country];stockpiles[country]=std::move(step.stocks);
-            for(const auto& line:step.report)profiles[country].budget-=line.actualUnits*equipmentProductionCost(line.recipe);
+            for(const auto& line:step.report) {
+                const double cost=line.actualUnits*equipmentProductionCost(line.recipe);profiles[country].budget-=cost;
+                recordFinance(int(country),hoi5::FinanceKind::equipment,-cost);
+            }
             productionReports[country]=std::move(step.report);
             botLedger.advance(int(country),hours);
             for(auto [key,amount]:step.output) botLedger.record(int(country),hoi5::FlowKind::output,key,amount);
@@ -8942,16 +9135,22 @@ struct World {
             }
         }
         advanceVehicleProduction(hours);
+        checkpointFinance(hoi5::FinanceKind::vehicles);
         if(debug) debug->record("server_production",productionStart);
         advancePoliticsHours(hours,debug);
+        checkpointFinance(hoi5::FinanceKind::loansPolitics);
         const bool civilWar = profiles.size() != countriesBeforePolitics;
         hoi5::traceSimulation("constructionStart");
         const auto constructionStart = Clock::now();
         auto constructionProfiles=profiles;
+        std::vector<double> constructionCashOpening(profiles.size());
         for(int i=0;i<int(profiles.size());++i) {
             const double bonus=1.+.08*researchLevel(i,"construction");
             constructionProfiles[i].industryEfficiency*=bonus;
             constructionProfiles[i].cityBuildMultiplier*=bonus;
+            if(!hoi5::legacyBotFinance() && i!=controlledCountry && fiscalBot(i))
+                constructionProfiles[i].budget=std::max(0.,profiles[i].budget-botFiscalEnvelope(i).reserve);
+            constructionCashOpening[i]=constructionProfiles[i].budget;
         }
         const bool built = construction.advance(tiles,constructionProfiles,stockpiles,hours,
             [&](int country,int index,hoi5::Building building,bool repair) {
@@ -8980,8 +9179,9 @@ struct World {
 
                 if (building == hoi5::airbase)
                     air.registerConstructedBase(country,index,tile.buildings[hoi5::airbase]);
-            },[&](int index) { return battles.contains(index); },debug,marketRecoveryCredit());
-        for(std::size_t i=0;i<profiles.size();++i)profiles[i].budget=constructionProfiles[i].budget;
+            },[&](int index) { return battles.contains(index); },debug,constructionRecoveryCredit());
+        for(std::size_t i=0;i<profiles.size();++i)profiles[i].budget+=constructionProfiles[i].budget-constructionCashOpening[i];
+        checkpointFinance(hoi5::FinanceKind::construction);
         reportConstructionAlerts(hours);
         if (debug) debug->record("server_construction",constructionStart);
         hoi5::traceSimulation("populationStart");
@@ -9012,8 +9212,8 @@ struct World {
         hoi5::traceSimulation("divisionsStart");
         const auto divisionsStart = Clock::now();
         advanceManualFrontTimers(hours);
-        bool ownershipChanged = updateDivisions(hours) || civilWar;
-        for(auto& unit:divisions)refreshVehicleCombat(unit);
+        bool ownershipChanged = updateDivisions(hours,debug) || civilWar;
+        {hoi5::DebugMeasure vehiclesTiming(debug,"server_vehicle_combat");for(auto& unit:divisions)refreshVehicleCombat(unit);}
         if (debug) debug->record("server_divisions",divisionsStart);
         {
             hoi5::DebugMeasure timing(debug,"server_training");
@@ -9066,12 +9266,20 @@ struct World {
                 if (tile.owner >= 0) profiles[tile.owner].population += tile.population;
         }
         if ((airDamage || strategicDamage || battleDamage || helipadBuilt || ownershipChanged || demographicEconomyDirty) && !capitals.empty()) refreshBuildings();
+        checkpointFinance(hoi5::FinanceKind::other);
         updateBots(hours,debug);
+        if(!hoi5::legacyBotFinance())for(auto& bot:supplyBots)
+            if(botDifficulty(bot.owner)==3 && profiles[bot.owner].population>0. && profiles[bot.owner].budget<0.)botEmergencySupport(bot);
+        checkpointFinance(hoi5::FinanceKind::aiActions);
+        for(auto& account:financeAudit)account.hours+=hours;
         if(demographicEconomyDirty && !capitals.empty()) refreshBuildings();
         news.flushNotices();
     }
 
 #include "strategic_world.hpp"
+#include "ai_strategy_world.hpp"
+#include "ai_strategy_debug_world.hpp"
+#include "ai_finance_world.hpp"
 
     void updateVisualMotion(double dt) {
         if (dt <= 0.) return;
@@ -9090,6 +9298,7 @@ constexpr float spacing = 1.7320508f * radius;
 sf::Vector2f center(int q, int r) {
     return {100.f + spacing * (q + .5f * (r % 2)), -100.f - 1.5f * radius * r};
 }
+float lobbyPreviewY(float row,float lastRow) {return lastRow>0?1.f-row/lastRow:0.f;}
 
 int tileAtWorldPosition(int size,sf::Vector2f point) {
     const int row = int(std::floor((center(0,0).y-point.y)/(1.5f*radius)));
@@ -10164,6 +10373,9 @@ void drawFieldHelipad(sf::RenderWindow& target,sf::Vector2f position,sf::Color o
 #include "strategic_panel.hpp"
 #include "tests/strategic_strikes_check.hpp"
 #include "tests/strategic_interface_check.hpp"
+#include "tests/ai_strategy_world_check.hpp"
+#include "tests/ai_finance_check.hpp"
+#include "tests/strategic_journal_check.hpp"
 #include "tests/strategic_interface_check.hpp"
 
 int main(int argc, char** argv) try {
@@ -10172,6 +10384,37 @@ int main(int argc, char** argv) try {
     hoi5::loadCountryNames(source/"data");
     World world(directory / "reference-map.txt");
     const std::string_view mode = argc > 1 ? argv[1] : "";
+    const bool renderBenchmark=mode=="--benchmark-render-save";
+    hoi5::SimulationClock renderBenchmarkClock;
+    if(renderBenchmark) {
+        if(argc<4)throw std::runtime_error("Usage: --benchmark-render-save save-file output-directory [seconds]");
+        world=hoi5::save::readGame(argv[2],renderBenchmarkClock);
+        renderBenchmarkClock.setSpeed(5);renderBenchmarkClock.setPaused(false);
+        std::filesystem::create_directories(argv[3]);
+    }
+    if(mode=="--check-strategic-ai")return checkStrategicAIWorld();
+    if(mode=="--check-ai-finance")return checkAIFinance();
+    if(mode=="--check-finance-save") {
+        if(argc<5 || argc>6)throw std::runtime_error("Usage: --check-finance-save save-file days output-directory [difficulty]");
+        hoi5::SimulationClock clock;auto test=hoi5::save::readGame(argv[2],clock);
+        const int days=std::stoi(argv[3]);if(days<1 || days>3650)return 2;
+        if(argc==6){test.difficulty=std::stoi(argv[5]);if(test.difficulty<0 || test.difficulty>3)return 2;test.lobbyDifficulty.fill(test.difficulty);}
+        const std::filesystem::path output=argv[4];std::filesystem::create_directories(output);
+        test.checkpointFinance(hoi5::FinanceKind::other);test.exportFinanceAudit(output/"finance.csv",0,true);
+        const int start=clock.elapsedHours;
+        for(int elapsed=6;elapsed<=days*24;elapsed+=6) {
+            const int hour=start+elapsed;
+            const auto rotation=hour>=clock.nextMarketExecutionHour()?std::optional{clock.marketTickCount+1}:std::nullopt;
+            test.advance(6,nullptr,rotation);clock.resumeAtHour(hour);
+            if(elapsed%720==0 || elapsed==days*24)test.exportFinanceAudit(output/"finance.csv",elapsed/24);
+        }
+        for(int owner=0;owner<int(test.financeAudit.size());++owner) {
+            const auto& account=test.financeAudit[owner];double total=0.;for(double amount:account.totals)total+=amount;
+            if(!std::isfinite(total) || std::abs(test.profiles[owner].budget-account.opening-total)>.1)throw std::runtime_error("Financial audit did not reconcile");
+        }
+        std::cout<<"Financial audit complete: "<<days<<" days; legacy="<<hoi5::legacyBotFinance()<<'\n';return 0;
+    }
+    if(mode=="--check-strategic-journal-ui")return checkStrategicJournal(argc>2?std::filesystem::path(argv[2]):directory/"strategy-journal-ui");
     if(mode=="--check-large-research" && argc==8)return checkLargeResearchCampaign(unsigned(std::stoul(argv[2])),std::stoi(argv[3]),argv[4],std::stoi(argv[5]),std::stoi(argv[6]),argv[7]);
     if(mode=="--check-research-effects")return checkResearchEffects();
     if(mode=="--check-research-bots")return checkResearchBots();
@@ -11041,10 +11284,21 @@ int main(int argc, char** argv) try {
         std::vector<double> delivered(countries), needed(countries);
         constexpr std::array<std::string_view,hoi5::buildingCount> buildingNames{
             "city","village","warehouse","supply_depot","port","fuel_storage","refinery","oil_gas_rig","industry","farms","mine","airbase","fortification","field_helipad"};
+        std::ofstream countryResources;
+        if(argc>8) {
+            std::filesystem::create_directories(argv[8]);countryResources.open(std::filesystem::path(argv[8])/"resources.csv");
+            countryResources<<"seed,scenario,day,country,resource,stock,nominal_monthly_output,nominal_monthly_input,produced_total,consumed_total,imported_total,exported_total,unit_price\n";
+        }
         std::cout << "seed,scenario,difficulty,size,country,day,generation_ms,food_placement_ms,plan_initialization_ms,land,climate,food_stock,unfertilized_food,food_need,forecast_food,forecast_fertilizer,food_delivery,completed_projects,steel_power,goods_power,steel_produced,goods_produced,depot_area,fort_area,army_supply,blocked_days,max_blocked_streak,pending,deferred,front_supply_target,reason,budget,operating_balance,production_power,days_since_economic_build,origin_country,born_day,army_expenses,political_expenses,trade_balance,live_divisions,dead_divisions,population,tax_population,tax_small_business,tax_large_business,stability,goods_delivery,demobilized_divisions,parked_aircraft,export_earned,import_spent,sustainable_export_income,recurring_import_cost,export_contracts";
         for(auto key:buildingNames) std::cout<<",built_"<<key<<",new_sites_"<<key<<",built_area_"<<key<<",effective_area_"<<key;
-        std::cout<<",population_capacity,max_faction_radicalization,children,working_age,elderly,serving_personnel,available_manpower\n";
+        std::cout<<",population_capacity,max_faction_radicalization,children,working_age,elderly,serving_personnel,available_manpower,strategy,strategy_phase,strategy_target,strategy_progress,strategy_reserved,emergency_uses,strategic_strikes,nuclear_strikes";
+        for(int strategy=0;strategy<36;++strategy)std::cout<<",strategy_"<<strategy<<"_selected,strategy_"<<strategy<<"_succeeded,strategy_"<<strategy<<"_failed,strategy_"<<strategy<<"_cancelled";
+        for(int action=0;action<21;++action)std::cout<<",foreign_action_"<<action;
+        for(int trait=0;trait<9;++trait)std::cout<<",personality_"<<trait;
+        std::cout<<",research_completed,agreements_active";
+        std::cout<<'\n';
         const auto report = [&](int day) {
+            if(argc>8)test.exportFinanceAudit(std::filesystem::path(argv[8])/"finance.csv",day,day==0);
             for (int owner=0;owner<int(test.profiles.size());++owner) {
                 std::array<double,hoi5::buildingCount> effectiveArea{};
                 int land=0, pending=0,deferred=0; double climate=0, baseFood=0, foodNeed=0, supply=0, units=0, steel=0, goods=0,depots=0,forts=0,frontTarget=.5;
@@ -11098,7 +11352,31 @@ int main(int argc, char** argv) try {
                 const auto demographics=test.countryDemographics(owner);
                 double serving=0.;for(const auto& unit:test.divisions) if(unit.owner==owner && unit.combat.strength>0) serving+=unit.manpower;
                 std::cout<<','<<populationCapacity<<','<<*std::ranges::max_element(politics.factionRadicalization)
-                    <<','<<demographics.children()<<','<<demographics.working()<<','<<demographics.elderly()<<','<<serving<<','<<test.availableManpower(owner)<<'\n';
+                    <<','<<demographics.children()<<','<<demographics.working()<<','<<demographics.elderly()<<','<<serving<<','<<test.availableManpower(owner);
+                test.ensureStrategicBrains();const auto& brain=test.strategyCampaign.brains[owner];
+                std::cout<<','<<int(brain.plan.kind)<<','<<int(brain.plan.phase)<<','<<brain.plan.target<<','<<brain.plan.progress<<','<<brain.plan.moneyReserved<<','<<brain.emergencyUses<<','<<brain.strikes<<','<<brain.nuclearStrikes;
+                for(int strategy=0;strategy<36;++strategy)std::cout<<','<<brain.selected[strategy]<<','<<brain.succeeded[strategy]<<','<<brain.failed[strategy]<<','<<brain.cancelled[strategy];
+                for(int count:brain.actions)std::cout<<','<<count;
+                for(double trait:brain.personality.values)std::cout<<','<<trait;
+                std::cout<<','<<(owner<int(test.research.size())?test.research[owner].completed.size():0)<<','
+                    <<std::ranges::count_if(test.strategyCampaign.agreements,[&](const auto& a){return !a.ended && (a.proposer==owner || a.partner==owner);});
+                std::cout<<'\n';
+                if(countryResources) {
+                    hoi5::Stockpile output,input;
+                    std::set<std::string_view> keys;
+                    for(const auto& [key,amount]:test.stockpiles[owner])keys.insert(key);
+                    for(const auto& stage:test.production[owner]) {
+                        for(const auto& [key,amount]:stage.outputs){output[key]+=amount;keys.insert(key);}
+                        for(const auto& [key,amount]:stage.inputs){input[key]+=amount;keys.insert(key);}
+                    }
+                    std::map<std::string_view,std::array<double,4>> quantities;
+                    for(const auto& [flow,amount]:test.botLedger.totals[owner]) {
+                        const auto [kind,key,partner]=flow;(void)partner;
+                        quantities[key][std::size_t(kind)]+=amount;keys.insert(key);
+                    }
+                    for(auto key:keys)countryResources<<seed<<','<<scenario<<','<<day<<','<<owner<<','<<key<<','<<hoi5::value(test.stockpiles[owner],key)<<','
+                        <<hoi5::value(output,key)<<','<<hoi5::value(input,key)<<','<<quantities[key][0]<<','<<quantities[key][1]<<','<<quantities[key][2]<<','<<quantities[key][3]<<','<<test.market.price(key)<<'\n';
+                }
             }
             std::cout<<std::flush;
         };
@@ -11114,6 +11392,16 @@ int main(int argc, char** argv) try {
                 for(auto [key,amount]:test.stockpiles[owner]) if(!std::isfinite(amount) || amount<-.001) valid=false;
             }
         };
+        std::ofstream strategyEvents,stepMetrics;
+        constexpr std::array strategyProfileKeys{"ai_reviews","ai_regions","ai_supply_planning","ai_defense_planning","ai_economy_planning","ai_front_planning","ai_air_planning","ai_tasks","server_market","server_production","server_construction","server_building_refresh","server_politics","server_ground_battles","server_replenish","server_vehicle_refit","server_vehicle_combat","ai_strategy","ai_movement_execution","ai_order_execution","ai_diplomacy_planning","ai_expansion_planning","ai_recruitment_planning"};
+        const std::filesystem::path campaignDirectory=argc>8?std::filesystem::path(argv[8]):std::filesystem::path{};
+        if(!campaignDirectory.empty()) {
+            std::filesystem::create_directories(campaignDirectory);
+            strategyEvents.open(campaignDirectory/"strategy-events.csv");strategyEvents<<"hour,owner,target,plan,kind,reason,amount\n";
+            stepMetrics.open(campaignDirectory/"steps.csv");stepMetrics<<"hour,milliseconds,ai_ms,economy_ms,divisions_ms";
+            for(auto key:strategyProfileKeys)stepMetrics<<','<<key;
+            stepMetrics<<'\n';
+        }
         validate();report(0);
         for(int hour=6;hour<=days*24;hour+=6) {
             if(scenario=="war" && hour==31*24) test.diplomacy.relation(0,1).war=true;
@@ -11123,7 +11411,22 @@ int main(int argc, char** argv) try {
                 for(auto& [pair,ties]:test.diplomacy.relations) ties.war=false;
             }
             hoi5::traceSimulation("hour="+std::to_string(hour));
-            test.advance(6,nullptr,hour%168==0?std::optional{hour/168}:std::nullopt);
+            hoi5::DebugProfiler campaignProfiler;
+            const auto stepStart=std::chrono::steady_clock::now();
+            test.advance(6,stepMetrics?&campaignProfiler:nullptr,hour%168==0?std::optional{hour/168}:std::nullopt);
+            if(stepMetrics) {
+                campaignProfiler.frame(1.);
+                stepMetrics<<hour<<','<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-stepStart).count()<<','
+                    <<campaignProfiler.average({"",{"ai_total"}})<<','<<campaignProfiler.average({"",{"server_economy"}})<<','<<campaignProfiler.average({"",{"server_divisions"}});
+                for(auto key:strategyProfileKeys)stepMetrics<<','<<campaignProfiler.average({"",{key}});
+                stepMetrics<<'\n';
+                for(const auto& event:test.strategyCampaign.events)strategyEvents<<event.hour<<','<<event.owner<<','<<event.target<<','<<event.plan<<','<<event.kind<<','<<int(event.reason)<<','<<event.amount<<'\n';
+                test.strategyCampaign.events.clear();
+                if(hour==1825*24 || hour==3650*24) {
+                    hoi5::SimulationClock snapshotClock;snapshotClock.resumeAtHour(hour);snapshotClock.speed=5;
+                    hoi5::save::writeGame(campaignDirectory/("year-"+std::to_string(hour/(365*24))+".h5save"),test,snapshotClock,true);
+                }
+            }
             if(scenario=="peace") for(auto& [pair,ties]:test.diplomacy.relations) ties.war=false;
             delivered.resize(test.profiles.size());needed.resize(test.profiles.size());
             blockedDays.resize(test.profiles.size());maxBlocked.resize(test.profiles.size());streak.resize(test.profiles.size());
@@ -11343,7 +11646,7 @@ int main(int argc, char** argv) try {
             test.treasury[owner] = {};
             test.treasury[owner].army = 1e6;
             if (test.botEmergencySupport(bot) != (level > 0)) return 1;
-            if (bot.nextEmergencyDay != cooldown[level] || test.botEmergencySupport(bot)) return 1;
+            if (bot.nextEmergencyDay != (level==3 && !hoi5::legacyBotFinance()?0:cooldown[level]) || test.botEmergencySupport(bot)) return 1;
             if ((bot.emergencyDebt > 0.) != (level == 1)) return 1;
             if (level >= 2 && bot.intelligence <= .25) return 1;
         }
@@ -12125,9 +12428,11 @@ int main(int argc, char** argv) try {
             test.market.contractAmount(owner,"light_fighter",true)<=0 || test.market.contractAmount(owner,"light_fighter",true)>=1.) return 1;
         test.training.clear();test.air.wings.clear();test.air.defense.clear();test.profiles[owner].budget=1e6;
         test.treasury[owner].population=100000.;test.botHours=500;bot.nextFiscalReview=0;
+        test.diplomacy.countries[owner].taxes.fill(2); // Exercise payroll cuts after the legal tax levers are exhausted.
         test.diplomacy.relation(owner,0).war=true;test.reviewBotStandingCosts(bot);
         if(bot.demobilizedDivisions || bot.parkedAircraft) return 1;
         test.diplomacy.relation(owner,0).war=false;
+        bot.nextFiscalReview=0;
         for(auto& unit:test.divisions) if(unit.owner==owner && unit.combat.strength>0) {unit.route.clear();unit.battle=-1;unit.retreating=false;unit.q=test.capitals[owner]%test.size;unit.r=test.capitals[owner]/test.size;}
         test.capacities[owner]["fuel"]=test.capacities[owner]["finished"]=1e12;
         const auto countBefore=std::ranges::count_if(test.divisions,[&](const auto& u){return u.owner==owner && u.combat.strength>0;});
@@ -12437,8 +12742,13 @@ int main(int argc, char** argv) try {
             return task.kind == hoi5::BotTask::Kind::politics &&
                 task.politicalAction == int(hoi5::ForeignAction::justify);
         });
-        if (justify == bot.tasks.end() || !test.applyBotPolitics(bot,*justify) ||
-            !test.diplomacy.goals.contains({owner,target})) return 1;
+        if (justify == bot.tasks.end())return 1;
+        if(!hoi5::legacyBotFinance()) {
+            const double before=test.profiles[owner].budget;
+            if(test.applyBotPolitics(bot,*justify) || test.profiles[owner].budget!=before)return 1;
+            test.diplomacy.day+=30; // One paid diplomatic initiative per month, even across action types.
+        }
+        if(!test.applyBotPolitics(bot,*justify) || !test.diplomacy.goals.contains({owner,target})) return 1;
         bot.tasks.clear();
         test.diplomacy.relation(owner,target).war = true;
         policy.warSupport = .3;
@@ -13976,6 +14286,8 @@ int main(int argc, char** argv) try {
             std::pair{50,12},std::pair{75,13},std::pair{100,16},std::pair{150,21}}) {
             auto spawns = lobbySpawnTiles(size,146591);
             if (int(spawns.size()) != capacity || lobbyCapacity(size) != capacity) return 1;
+            for(int a:spawns)for(int b:spawns)
+                if((center(0,a/size).y-center(0,b/size).y)*(lobbyPreviewY(float(a/size),float(size-1))-lobbyPreviewY(float(b/size),float(size-1)))<0)return 1;
             std::swap(spawns.front(),spawns.back());
             const auto generated = generateWorld(size,capacity,146591,1,spawns);
             if (generated.capitals != spawns) return 1;
@@ -14088,7 +14400,7 @@ int main(int argc, char** argv) try {
     const bool inspectNews = mode == "--inspect-news" || inspectInterface;
     if (!mode.empty() && !saveFlowSmoke && !saveMenuSmoke && !constructionSmoke && !resourcesSmoke && !productionSmoke && !researchSmoke && !tradeSmoke && !wingCreationSmoke && !countrySmoke &&
         !armySmoke && !warningSmoke && !inspectBattle && !inspectNews && !strategicSmoke &&
-        mode != "--smoke-window" && mode != "--smoke-generation" &&
+        mode != "--smoke-window" && mode != "--smoke-generation" && !renderBenchmark &&
         !(mode == "--check-settings-window" && argc == 3)) {
         std::cerr << "Unknown or incomplete command: " << mode << '\n';
         return 2;
@@ -14171,7 +14483,8 @@ int main(int argc, char** argv) try {
     const bool settingsCheck = mode == "--check-settings-window" && argc == 3;
     const auto settingsPaths = hoi5::settingsFiles(directory);
     const auto readPath = settingsCheck ? std::filesystem::path(argv[2]) : settingsPaths.latest();
-    auto settings = smoke || inspectBattle || inspectNews ? hoi5::Settings{} : hoi5::loadSettings(readPath,int(resolutions.size()));
+    auto settings = smoke || inspectBattle || inspectNews || renderBenchmark ? hoi5::Settings{} : hoi5::loadSettings(readPath,int(resolutions.size()));
+    if(renderBenchmark){settings.musicVolume=0;settings.soundVolume=0;settings.fullscreen=false;settings.resolution=2;}
     const auto createWindow = [&](sf::RenderWindow& target,int resolution,bool fullscreen) {
         const sf::VideoMode video(resolutions[resolution]);
         const std::string title = "HOI5 "+std::string(gameVersion);
@@ -14196,7 +14509,7 @@ int main(int argc, char** argv) try {
     if (settingsCheck)
         return settings.soundVolume == 37 && settings.musicVolume == 24 && !fullscreen &&
             window.getSize() == sf::Vector2u{1366,768} ? 0 : 1;
-    if (!smoke && !inspectBattle && !inspectNews &&
+    if (!smoke && !inspectBattle && !inspectNews && !renderBenchmark &&
         (fullscreen != requestedFullscreen || settings.resolution != requestedResolution)) {
         settings.fullscreen = fullscreen;
         if (!hoi5::saveSettings(settingsPaths,settings))
@@ -14247,10 +14560,11 @@ int main(int argc, char** argv) try {
     sf::View camera = window.getDefaultView();
     auto target = center(world.capitalQ, world.capitalR);
     camera.setCenter(target);
-    bool playing = saveFlowSmoke || mode == "--smoke-window" || constructionSmoke || resourcesSmoke || productionSmoke || researchSmoke || tradeSmoke ||
+    bool playing = renderBenchmark || saveFlowSmoke || mode == "--smoke-window" || constructionSmoke || resourcesSmoke || productionSmoke || researchSmoke || tradeSmoke ||
         wingCreationSmoke || countrySmoke || armySmoke || warningSmoke || inspectBattle || inspectNews || strategicSmoke;
     int& player = world.controlledCountry;
     hoi5::DeveloperMenu developerMenu;
+    hoi5::StrategicJournalPanel strategicJournal;
     bool dragging = false;
     bool setup = false, pauseMenu = saveFlowSmoke;
     sf::FloatRect populationHoverRect,budgetHoverRect,resourceHoverRect;
@@ -14292,6 +14606,7 @@ int main(int argc, char** argv) try {
     bool pendingFullscreen = fullscreen, resolutionOpen = false;
     int activeSlider = -1;
     hoi5::SimulationClock simulation;
+    if(renderBenchmark)simulation=renderBenchmarkClock;
     hoi5::NewsPanel newsPanel;
     auto& paused = simulation.paused;
     auto& speed = simulation.speed;
@@ -14762,7 +15077,7 @@ int main(int argc, char** argv) try {
         const auto b = lobbyMap();
         const int size = sizes[sizeChoice], tile = spawnTiles.at(slot), row = tile/size;
         return b.position+b.size*0.04f +
-            sf::Vector2f{(tile%size+(row%2)*.5f)/(size-.5f),float(row)/(size-1)}*(b.size.x*.92f);
+            sf::Vector2f{(tile%size+(row%2)*.5f)/(size-.5f),lobbyPreviewY(float(row),float(size-1))}*(b.size.x*.92f);
     };
     const auto lobbyTeamField = [&] { const auto b = lobbyBounds(); return sf::FloatRect{{b.position.x,b.position.y+261},{205,34}}; };
     const auto lobbyButton = [&](bool start) { const auto b = lobbyBounds(); return sf::FloatRect{
@@ -14919,6 +15234,7 @@ int main(int argc, char** argv) try {
     bool deferOffers = false;
     std::optional<hoi5::ForeignOffer> showDeferredOffer;
     const auto pendingPlayerOffer = [&]() -> const hoi5::ForeignOffer* {
+        if(renderBenchmark)return nullptr;
         if (!playing || pauseMenu) return nullptr;
         const auto found = std::ranges::find_if(world.diplomacy.offers,[&](const auto& offer) {
             return offer.target == player;
@@ -14948,6 +15264,7 @@ int main(int argc, char** argv) try {
         return sf::IntRect{{dialog.position.x+30,dialog.position.y+150+choice*62},{dialog.size.x-60,48}};
     };
     const auto protestPolicy = [&]() -> hoi5::CountryPolitics* {
+        if(renderBenchmark)return nullptr;
         if (!playing || world.controlledCountry >= int(world.diplomacy.countries.size())) return nullptr;
         auto& policy = world.diplomacy.countries[world.controlledCountry];
         return policy.protestPending ? &policy : nullptr;
@@ -15002,6 +15319,22 @@ int main(int argc, char** argv) try {
         if (capital >= 0) { target = center(capital%world.size,capital/world.size); camera.setCenter(target); }
     };
     int saveFlowStage=0,saveFlowFrames=0;double saveFlowBudget=0;
+    std::ofstream renderBenchmarkFrames;
+    const auto renderBenchmarkStart=DebugClock::now();
+    const double renderBenchmarkDuration=renderBenchmark && argc>4?std::clamp(std::atof(argv[4]),10.,300.):60.;
+    if(renderBenchmark) {
+        renderBenchmarkFrames.open(std::filesystem::path(argv[3])/"frames.csv");
+        renderBenchmarkFrames<<"seconds,frame_ms,simulation_hour,speed,paused,countries,divisions,draw_ms,server_ms\n";
+        int focus=world.capitals[world.controlledCountry];
+        std::map<int,int> concentrations;
+        for(const auto& unit:world.divisions)if(unit.combat.strength>0)++concentrations[unit.r*world.size+unit.q];
+        if(!concentrations.empty())focus=std::ranges::max_element(concentrations,{},[](const auto& entry){return entry.second;})->first;
+        if(focus>=0){target=center(focus%world.size,focus/world.size);camera.setCenter(target);}
+        // Overview stresses all visible tiles/counters; optional zoom allows a close-up repeat.
+        zoom=argc>5?std::clamp(float(std::atof(argv[5])),.05f,2.5f):.05f;
+        camera.setSize(sf::Vector2f(window.getSize())/zoom);
+        if(zoom<=.1f){target=center(world.size/2,world.size/2);camera.setCenter(target);}
+    }
     while (window.isOpen()) {
         const auto updateStart = DebugClock::now();
         const float frameSeconds = clock.restart().asSeconds();
@@ -15012,6 +15345,12 @@ int main(int argc, char** argv) try {
             return window.pollEvent();
         };
         while (const auto event = nextEvent()) {
+            if(strategicJournal.open) {
+                strategicJournal.event(*event);
+                if(!event->is<sf::Event::Closed>() && !event->is<sf::Event::Resized>())continue;
+            }else if(const auto* key=event->getIf<sf::Event::KeyPressed>();key && key->code==sf::Keyboard::Key::F5 && playing && !pauseMenu && hoi5::DeveloperMenu::singlePlayerSession && !countryModalOpen() && !playerOffer() && !protestPolicy()) {
+                strategicJournal.invalidate();strategicJournal.open=true;continue;
+            }
             // Global modal windows own input before any underlying production widget.
             if (pauseMenu || developerMenu.open || countryModalOpen() || playerOffer() || protestPolicy() || event->is<sf::Event::FocusLost>())
                 productionUi.cancelPointerCapture();
@@ -16369,7 +16708,7 @@ int main(int argc, char** argv) try {
                         ? std::optional{simulation.marketTickCount} : std::nullopt;
                     simulation.pendingMarketTicks = 0;
                     world.advance(hours,&debug,rotation);
-                    if (const auto* policy = protestPolicy(); policy && policy->protestDay >= 3)
+                    if (const auto* policy = protestPolicy(); !renderBenchmark && policy && policy->protestDay >= 3)
                         simulation.setPaused(true);
                     {
                         hoi5::DebugMeasure timing(&debug,"server_economy_history");
@@ -16377,12 +16716,12 @@ int main(int argc, char** argv) try {
                     }
                 });
                 debug.record("server_steps",stepsStart);
-                if (world.surrenderResult && !countryModalOpen()) {
+                if (!renderBenchmark && world.surrenderResult && !countryModalOpen()) {
                     surrenderOutcome = *world.surrenderResult;
                     world.surrenderResult.reset();
                     openCountryDetail(CountryDetail::surrenderResult);
                 }
-                if (world.pendingSurrender && !countryModalOpen()) {
+                if (!renderBenchmark && world.pendingSurrender && !countryModalOpen()) {
                     const int defeated = *world.pendingSurrender;
                     if (world.canCapitulate(defeated,player)) {
                         foreignTarget = defeated;
@@ -19616,7 +19955,7 @@ int main(int argc, char** argv) try {
                 sf::VertexArray land(sf::PrimitiveType::Triangles);
                 for (int r = 0; r < 48; ++r) for (int q = 0; q < 48; ++q) {
                     if (!lobbyLand[r*48+q]) continue;
-                    const auto point = mapOrigin+mapSize*.04f+sf::Vector2f{q-.5f,r-.5f}*sample;
+                    const auto point = mapOrigin+mapSize*.04f+sf::Vector2f{q-.5f,lobbyPreviewY(float(r),47.f)*47.f-.5f}*sample;
                     for (const auto offset : std::array<sf::Vector2f,6>{{{0,0},{1,0},{1,1},{0,0},{1,1},{0,1}}})
                         land.append({point+offset*(sample+.25f),{63,94,76}});
                 }
@@ -19719,6 +20058,7 @@ int main(int argc, char** argv) try {
                 label(window,font,"Колесо мыши — масштаб",{x,y-57},18);
                 label(window,font,"ЛКМ — выбрать дивизию, ПКМ — приказ",{x,y-24},18);
                 label(window,font,"Пробел — пауза, 1–5 — скорость, Esc — меню",{x,y+9},18);
+                label(window,font,"F5 — отладка ИИ и достижений (одиночная игра)",{x,y+42},18);
                 box(window,{size.x/2-150,y+100},{300,42},{30,39,50},{92,112,136});
                 label(window,font,"Назад",{size.x/2-132,y+109},18);            } else {
                 label(window,font,"HOI 5",{size.x/2-48,32},36);
@@ -20908,7 +21248,21 @@ int main(int argc, char** argv) try {
                     std::cout<<"Army strategic tab, clock speed and pause controls, production navigation passed\n";return 0;
             }
         }
+        if(strategicJournal.open)window.setView(gui);
+        strategicJournal.draw(window,cardFont,world);
         window.display();
+        if(renderBenchmark) {
+            const double elapsed=std::chrono::duration<double>(DebugClock::now()-renderBenchmarkStart).count();
+            const double frameMs=std::chrono::duration<double,std::milli>(DebugClock::now()-updateStart).count();
+            if(elapsed>=2.)renderBenchmarkFrames<<elapsed<<','<<frameMs<<','<<simulation.elapsedHours<<','<<simulation.speed<<','<<simulation.paused<<','<<world.profiles.size()<<','<<world.divisions.size()<<','
+                <<debug.average({"",{"draw_total"}})<<','<<debug.average({"",{"server_steps"}})<<'\n';
+            if(elapsed>=renderBenchmarkDuration) {
+                sf::Texture capture(window.getSize());capture.update(window);
+                if(!capture.copyToImage().saveToFile(std::filesystem::path(argv[3])/"frame.png"))throw std::runtime_error("Could not capture benchmark window");
+                std::cout<<"Rendered speed-5 benchmark complete: "<<elapsed<<" seconds, simulation hour "<<simulation.elapsedHours<<'\n';
+                return 0;
+            }
+        }
         if(researchSmoke && ++researchSmokeFrame>=4) {
             const auto ticker=newsPanel.tickerBounds();
             if(!researchUi.event(sf::Event::MouseWheelScrolled{sf::Mouse::Wheel::Vertical,1,{int(ticker.getCenter().x),int(ticker.getCenter().y)}}))

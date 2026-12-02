@@ -36,6 +36,19 @@
         const auto course=bot==supplyBots.end()?Course::development:bot->course.first;
         std::vector<std::pair<std::string,double>> targets;
         const auto add=[&](std::string id,double weight){targets.emplace_back(std::move(id),weight);};
+        if(owner<int(strategyCampaign.brains.size())) {
+            const auto& brain=strategyCampaign.brains[owner];
+            if(brain.plan.active() && brain.plan.id) {
+                using K=hoi5::StrategicKind;
+                if(brain.plan.kind==K::militaryIndustryStrike || brain.plan.kind==K::escalation) {
+                    add("cruise1",150);add("ballistic2",145);
+                }
+                if(brain.plan.kind==K::logistics || brain.plan.kind==K::frontAndRear)add("logistics2",150);
+                if(brain.plan.kind==K::sovereignty || brain.plan.kind==K::independence) {add("precision2",148);add("mining2",145);}
+                if(brain.plan.kind==K::jointDeterrence && brain.personality[hoi5::StrategicTrait::patience]>.65)add("nuclear4",105);
+                if(brain.plan.kind==K::escalation)add("nuclear4",155);
+            }
+        }
         if(owner<int(production.size()) && owner<int(stockpiles.size())) {
             const auto& model=production[owner];const auto& stock=stockpiles[owner];
             if(hoi5::value(stock,"food")<hoi5::value(model.passive[hoi5::upkeep].inputs,"food")*.7) {add("agronomy2",150);add("fertilizers2",142);add("mechanization2",138);}
@@ -78,7 +91,8 @@
         for(int owner=0;owner<int(profiles.size());++owner) {
             if(owner==controlledCountry || profiles[owner].budget<=0 || owner>=int(treasury.size()))continue;
             if(std::ranges::find(supplyBots,owner,&hoi5::BotSupplyState::owner)==supplyBots.end())continue;
-            const double limit=std::max(std::max(0.,taxedTreasury(owner).operatingBalance())/30.*.08,profiles[owner].budget/720.);
+            const double limit=hoi5::legacyBotFinance()?std::max(std::max(0.,taxedTreasury(owner).operatingBalance())/30.*.08,profiles[owner].budget/720.):
+                botFiscalEnvelope(owner).discretionary*.15/30.;
             const auto targets=botResearchTargets(owner);
             double spending=0;for(const auto& slot:research[owner].slots)if(const auto* t=hoi5::researchTechnology(slot.technology))spending+=t->dailyCost;
             for(int slot=0;slot<4;++slot)if(research[owner].slots[slot].technology.empty()) {
@@ -208,6 +222,8 @@
     }
     hoi5::Production fundedProduction(int country,int hours) const {
         auto result=production[country];double money=std::max(0.,profiles[country].budget);
+        if(!hoi5::legacyBotFinance() && country!=controlledCountry && fiscalBot(country))
+            money=std::min(money,botFiscalEnvelope(country).equipment*hours/720.);
         for(auto& line:result.lines) {
             const double cost=equipmentProductionCost(line.recipe)*line.plannedUnits*hours/720.;
             if(cost<=0)continue;
@@ -308,6 +324,9 @@
             const double total=hoi5::productionPower(tiles,country,profiles[country].industryEfficiency)*
                 researchIndustryMultiplier(country);
             double free=total;
+            double funded=std::max(0.,profiles[country].budget);
+            if(!hoi5::legacyBotFinance() && country!=controlledCountry && fiscalBot(country))
+                funded=std::min(funded,botFiscalEnvelope(country).vehicles*hours/720.);
             for(auto& line:state.lines) {
                 line.actual=line.moneySpent=0;line.limit.clear();
                 const auto* model=vehicleModels.find(line.model);if(!model || !state.owned.contains(line.model)){line.limit="Неизвестная модель";continue;}
@@ -319,7 +338,9 @@
                 const double before=profiles[country].budget;
                 const auto family=hoi5::vehicleFamily(recipe.design.kind);
                 const double capacity=hoi5::freeStorage(capacities[country],stock,family);
-                line.actual=hoi5::produceVehicles(recipe,power,hours,capacity,profiles[country].budget,resources,state.stock);
+                const double available=funded;
+                line.actual=hoi5::produceVehicles(recipe,power,hours,capacity,funded,resources,state.stock);
+                profiles[country].budget-=available-funded;
                 line.moneySpent=before-profiles[country].budget;
                 for(auto [key,amount]:recipe.resources) {
                     // Resource keys refer to the immutable registry, not the temporary copy.
@@ -357,15 +378,16 @@
             hoi5::reconcileVehicles(vehicleModels,national,family,hoi5::value(stockpiles[unit.owner],family));
             auto& equipment=unit.vehicleEquipment[family];hoi5::reconcileVehicles(vehicleModels,equipment,family,held);
             double remaining=required*.02*hours/24.*unit.lastSupplyRatio;
+            double untagged=std::max(0.,held-hoi5::vehicleCount(vehicleModels,equipment,family));
             for(int id:candidates) {
+                if(remaining<=0)break;
                 const auto* fresh=vehicleModels.find(id);if(!fresh || hoi5::vehicleFamily(fresh->design.kind)!=family || remaining<=0)continue;
+                if(national.models[id]<=0)continue;
                 const double score=quality(fresh->stats);
-                const double untagged=std::max(0.,held-hoi5::vehicleCount(vehicleModels,equipment,family));
-                auto baseline=hoi5::VehicleDesign{};baseline.kind=family==std::string_view("tank")?hoi5::VehicleKind::tank:hoi5::VehicleKind::ifv;
-                const auto old=hoi5::makeVehicleRecipe(1,0,"base",baseline,hoi5::ResearchState{});
-                if(score>quality(old.stats)+1e-6) {
+                const auto& baseline=hoi5::baselineVehiclePerformance(family==std::string_view("tank")?hoi5::VehicleKind::tank:hoi5::VehicleKind::ifv);
+                if(score>quality(baseline)+1e-6) {
                     const double moved=std::min({remaining,untagged,std::max(0.,national.models[id])});
-                    national.models[id]-=moved;equipment.models[id]+=moved;remaining-=moved;
+                    national.models[id]-=moved;equipment.models[id]+=moved;remaining-=moved;untagged-=moved;
                 }
                 for(auto& [oldId,count]:equipment.models)if(oldId!=id && count>0 && remaining>0) {
                     const auto* oldModel=vehicleModels.find(oldId);if(!oldModel || quality(oldModel->stats)+1e-6>=score)continue;
@@ -395,8 +417,7 @@
             hoi5::reconcileVehicles(vehicleModels,inventory,family,hoi5::value(unit.supplies,family));
             for(auto [id,count]:inventory.models) {
                 const auto* r=vehicleModels.find(id);if(!r || count<=0)continue;
-                auto baselineDesign=hoi5::VehicleDesign{};baselineDesign.kind=r->design.kind;
-                const auto baseline=hoi5::makeVehicleRecipe(1,0,"base",baselineDesign,hoi5::ResearchState{}).stats;
+                const auto& baseline=hoi5::baselineVehiclePerformance(r->design.kind);
                 const double weight=std::clamp(count/required,0.,1.)*required/capacity*unit.design->combat.vehicles;
                 const auto add=[&](double hoi5::CombatStats::* field,double actual,double base) {
                     const double baselineValue=unit.combat.*field;

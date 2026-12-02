@@ -37,15 +37,20 @@ struct FlowLedger {
 
     std::pair<std::map<FlowKey,double>,double> rates(int country,double now) {
         sample(country,now);
-        const auto& history = samples[country];
+        return observedRates(country,now);
+    }
+    std::pair<std::map<FlowKey,double>,double> observedRates(int country,double now) const {
+        const auto found=samples.find(country);const auto elapsedHours=hours.find(country);const auto current=totals.find(country);
+        if(found==samples.end() || found->second.empty() || elapsedHours==hours.end() || current==totals.end())return {{},0.};
+        const auto& history = found->second;
         const auto baseline = std::ranges::find_if(history,[&](const auto& entry) {
             return entry.observedHour >= now-168.;
         });
         const auto& first = baseline == history.end() ? history.front() : *baseline;
-        const double elapsed = hours[country]-first.elapsedHours;
+        const double elapsed = elapsedHours->second-first.elapsedHours;
         if (elapsed <= 0) return {{},0.};
         std::map<FlowKey,double> result;
-        for (const auto& [key,amount] : totals[country]) {
+        for (const auto& [key,amount] : current->second) {
             const auto old = first.totals.find(key);
             result[key] = (amount-(old == first.totals.end() ? 0. : old->second))*720./elapsed;
         }

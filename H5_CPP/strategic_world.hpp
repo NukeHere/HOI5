@@ -1,5 +1,119 @@
 // Included inside World. Strategic projectiles own their AirSalvo, preserving
 // the old salvo/save layout and using the same physical interception paths.
+    // Uses the same validation, inventory reservation and interception as human orders.
+    // One operation per country; no repeated free volleys or neutral target probing.
+    void planBotStrategicStrike(const hoi5::BotSupplyState& bot) {
+        const int owner=bot.owner;
+        if(owner<0 || owner>=int(profiles.size()) || owner>=int(capitals.size()))return;
+        if(!botAtWar(owner)) return;
+        ensureStrategicBrains();
+        auto& brain=strategyCampaign.brains[owner];
+        if(botHours<brain.nextStrike)return;
+        brain.nextStrike=botHours+168;
+        const bool armed=std::ranges::any_of(hoi5::strategicWeapons,[&](int weapon){return hoi5::value(stockpiles[owner],hoi5::munitions[weapon].key)>=1.;});
+        if(!armed)return;
+        const bool carrier=hoi5::value(stockpiles[owner],"missile_launcher")>=1. ||
+            std::ranges::any_of(strategic.batteries,[&](const auto& battery){return battery.owner==owner && battery.health>0;}) ||
+            std::ranges::any_of(air.wings,[&](const auto& wing){return wing.owner==owner && wing.readyCount()>0;});
+        if(!carrier)return;
+        if(std::ranges::none_of(strategic.batteries,[&](const auto& battery){return battery.owner==owner && battery.health>0;}) &&
+            hoi5::value(stockpiles[owner],"missile_launcher")>=1. && capitals[owner]>=0)
+            deployMissileBattery(owner,capitals[owner]);
+        const bool recordedRetaliation=brain.lastNuclearAttackHour>=0 && botHours-brain.lastNuclearAttackHour<=8760 &&
+            brain.nuclearAttacker>=0 && diplomacy.hostile(owner,brain.nuclearAttacker);
+        const bool retaliating=recordedRetaliation || std::ranges::any_of(strategic.strikes,[&](const auto& strike) {
+            return strike.order.nuclear && strike.arrived>0 && diplomacy.hostile(owner,strike.order.owner) &&
+                std::ranges::any_of(strike.affectedTargets,[&](int tile){return tiles[tile].owner==owner;});
+        });
+        const bool nuclear=brain.plan.active() && brain.plan.kind==hoi5::StrategicKind::escalation &&
+            hoi5::value(stockpiles[owner],"nuclear_warhead")>=1. &&
+            (retaliating || (botCapitalThreatened(owner) && brain.personality[hoi5::StrategicTrait::risk]>.75));
+        for(const auto& strike:strategic.strikes)
+            if(strike.order.owner==owner && (strike.active() || strategic.hours-strike.created<168.)) return;
+        std::optional<hoi5::StrategicOrder> best;
+        std::vector<std::pair<double,hoi5::StrategicOrder>> candidates;
+        std::vector<std::pair<double,int>> targets;
+        hoi5::AirWing probe{owner,capitals[owner],5,1};
+        probe.targetPriorities={"supply_infrastructure","industry","bases","air_defense","missile_launcher","enemy_units"};
+        for(int tile=0;tile<int(tiles.size());++tile) {
+            if(tiles[tile].owner<0 || !diplomacy.hostile(owner,tiles[tile].owner)) continue;
+            const auto [score,object]=strategicTileScore(probe,tile,true);
+            (void)object;
+            if(score>0.) targets.emplace_back(score,tile);
+        }
+        std::ranges::sort(targets,[](const auto& a,const auto& b) {
+            return a.first!=b.first?a.first>b.first:a.second<b.second;
+        });
+        if(targets.size()>8) targets.resize(8);
+        if(targets.empty()) return;
+        const auto consider=[&](hoi5::StrategicOrder order) {
+            order.nuclear=nuclear && order.weapon!=7;
+            const auto& weapon=hoi5::munitions[order.weapon];
+            if(hoi5::value(stockpiles[owner],weapon.key)<1.) return;
+            for(const auto& [score,target]:targets) {
+                const int distance=hoi5::airHexDistance(order.origin,target,size);
+                if(distance<weapon.minRange || distance>weapon.maxRange) continue;
+                order.targets={target};
+                if(order.nuclear) {
+                    bool safe=true;
+                    const auto check=[&](int tile) {
+                        if(tiles[tile].owner>=0 && !diplomacy.hostile(owner,tiles[tile].owner))safe=false;
+                    };
+                    check(target);for(int tile:botGeography.adjacent(target))check(tile);
+                    for(const auto& unit:divisions)if(unit.combat.strength>0 && !diplomacy.hostile(owner,unit.owner) &&
+                        hoi5::airHexDistance(unit.r*size+unit.q,target,size)<=1)safe=false;
+                    if(!safe)continue;
+                }
+                const double adjusted=score*weapon.accuracy*weapon.warhead/
+                    ((1.+distance*.02)*std::max(1.,market.price(weapon.key)));
+                candidates.emplace_back(adjusted,order);
+            }
+        };
+        std::vector<std::pair<double,int>> launchSites;
+        for(const auto& region:bot.regions)for(int tile:region.borders) {
+            if(tiles[tile].owner!=owner || tiles[tile].supply<.25 || airDefenseWater(tile))continue;
+            int nearest=size*2;for(const auto& target:targets)nearest=std::min(nearest,hoi5::airHexDistance(tile,target.second,size));
+            launchSites.emplace_back(nearest+(1.-tiles[tile].supply)*3.,tile);
+        }
+        std::ranges::sort(launchSites);
+        if(launchSites.size()>3)launchSites.resize(3);
+        for(const auto& battery:strategic.batteries) {
+            if(battery.owner!=owner || battery.health<=0 || strategicBatteryBusy(battery.id)) continue;
+            for(int weapon:hoi5::strategicWeapons) {
+                if(weapon==7) continue;
+                hoi5::StrategicOrder order;
+                order.owner=owner;order.source=battery.id;order.origin=battery.tile;order.weapon=weapon;
+                order.categories=(1u<<0)|(1u<<1)|(1u<<4)|(1u<<5)|(1u<<7)|(1u<<8);
+                consider(order);
+                for(const auto& site:launchSites)if(site.second!=battery.tile) {order.origin=site.second;consider(order);}
+            }
+        }
+        for(int index=0;index<int(air.wings.size());++index) {
+            const auto& wing=air.wings[index];
+            if(wing.owner!=owner || strategicWingBusy(index)) continue;
+            for(int weapon:hoi5::strategicWeapons) {
+                hoi5::StrategicOrder order;
+                order.owner=owner;order.source=index;order.origin=wing.base;order.weapon=weapon;
+                order.platform=hoi5::StrikePlatform::air;
+                order.categories=(1u<<0)|(1u<<1)|(1u<<4)|(1u<<5)|(1u<<7)|(1u<<8);
+                if(strategicAircraftType(order)<0 || wing.cooldown>0 || wing.abortedHours>0 || !canUseAirbase(wing))continue;
+                consider(order);
+                for(const auto& site:launchSites)if(site.second!=wing.base) {order.origin=site.second;consider(order);}
+            }
+        }
+        std::ranges::sort(candidates,[](const auto& a,const auto& b) {
+            if(a.first!=b.first)return a.first>b.first;
+            return std::tuple{a.second.weapon,a.second.source,a.second.origin,a.second.targets.front()}<
+                std::tuple{b.second.weapon,b.second.source,b.second.origin,b.second.targets.front()};
+        });
+        for(std::size_t i=0;i<std::min<std::size_t>(8,candidates.size());++i)
+            if(strategicOrderError(candidates[i].second).empty()){best=candidates[i].second;break;}
+        if(best && createStrategicStrike(*best).empty()) {
+            ++brain.strikes;if(best->nuclear)++brain.nuclearStrikes;
+            strategyCampaign.record({botHours,owner,tiles[best->targets.front()].owner,brain.plan.id,200,hoi5::StrategicReason::none,double(best->nuclear)});
+        }
+    }
+
     hoi5::MissileBattery* missileBattery(int id) {
         auto found=std::ranges::find(strategic.batteries,id,&hoi5::MissileBattery::id);
         return found==strategic.batteries.end()?nullptr:&*found;
@@ -175,6 +289,11 @@
         const auto measure=[&] {
             Snapshot state;
             for(int i=0;i<int(tiles.size());++i)if(inside(i)) {
+                if(tiles[i].owner>=0 && tiles[i].owner<int(profiles.size()) && tiles[i].owner!=strike.order.owner) {
+                    ensureStrategicBrains();auto& victim=strategyCampaign.brains[tiles[i].owner];
+                    victim.lastNuclearAttackHour=botHours;victim.nuclearAttacker=strike.order.owner;
+                    victim.memories[strike.order.owner].grievance=1.;
+                }
                 state.civilians+=tiles[i].population;
                 for(const auto& b:tiles[i].buildings)state.buildings+=b.area*b.health;
             }
@@ -184,6 +303,16 @@
         const auto before=measure();bool changed=false;
         const double batteryHealth=[&]{double n=0;for(const auto& b:strategic.batteries)if(inside(b.tile))n+=b.health;return n;}();
         if(strike.order.nuclear) {
+            if(strategyCampaign.firstNuclearOwner<0) {
+                strategyCampaign.firstNuclearOwner=strike.order.owner;strategyCampaign.firstNuclearHour=botHours;
+                ensureStrategicBrains();
+                const auto& history=strategyCampaign.brains[strike.order.owner];
+                if(strike.order.owner==controlledCountry && history.peacefulBeforeAggression && history.friendlyBeforeAggression &&
+                    history.aggressionHour>=0 && botHours-history.aggressionHour<=8760)awardStrategicAchievement(3);
+                if(strike.order.owner!=controlledCountry && history.peacefulBeforeAggression &&
+                    (history.friendlyBeforeAggression || strategyCampaign.brains[controlledCountry].memories[strike.order.owner].aidGiven>1e6) &&
+                    tiles[salvo.target].owner==controlledCountry)awardStrategicAchievement(2);
+            }
             if(strike.arrived==1)news.report(diplomacy.day,"nuclear_strike","Применено ядерное оружие",
                 std::string(countryNames[strike.order.owner])+": взрыв на клетке ("+std::to_string(salvo.target%size)+", "+
                 std::to_string(salvo.target/size)+"). Поражены также соседние гексы.",hoi5::NewsPriority::critical);

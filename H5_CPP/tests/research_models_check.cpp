@@ -63,7 +63,14 @@ int main() {
         check(!vehicleDesignError(airborne,r).empty(),"Airborne mass limit");
         for(auto kind:{VehicleKind::tank,VehicleKind::ifv,VehicleKind::airborne,VehicleKind::apc}) {
             auto d=base;d.kind=kind;check(vehicleDesignError(d,ResearchState{}).empty(),"Baseline vehicle unavailable");
+            const auto expected=makeVehicleRecipe(1,0,"base",d,ResearchState{}).stats;
+            const auto cached=baselineVehiclePerformance(kind);
+            check(cached.frontArmor==expected.frontArmor && cached.frontAttack==expected.frontAttack && cached.fuel==expected.fuel,"Cached baseline changed vehicle characteristics");
         }
+        VehicleModelRegistry sparse;
+        sparse.recipes={*registry.find(modern),*registry.find(old)};
+        check(sparse.find(old) && sparse.find(old)->id==old && sparse.find(modern) && sparse.find(modern)->id==modern,
+              "Fast registry lookup must retain sparse/reordered compatibility");
         std::cout<<"Research and vehicle model checks passed\n";
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}
 }

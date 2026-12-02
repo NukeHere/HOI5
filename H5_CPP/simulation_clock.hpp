@@ -23,6 +23,13 @@ public:
     bool paused = true;
 
     int nextMarketExecutionHour() const { return nextMarketHour; }
+    // Diagnostic campaign snapshots must restore the private market cursor too.
+    void resumeAtHour(int hours) {
+        elapsedHours=std::max(0,hours);accumulator=0.;pendingMarketTicks=0;
+        marketTickCount=elapsedHours<48?0:1+(elapsedHours-48)/168;
+        nextMarketHour=48+marketTickCount*168;
+        tickCount=elapsedHours/6;
+    }
 
     void setPaused(bool value) {
         paused = value;

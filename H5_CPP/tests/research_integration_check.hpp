@@ -68,7 +68,7 @@ inline int checkResearchIntegration(const std::filesystem::path& output,bool ui=
     // Legacy formats omit vehicle fields; format 5 contains the original research state only.
     for(int version:{4,5,6}) {
     std::stringstream legacy(std::ios::in|std::ios::out|std::ios::binary);hoi5::save::Archive archive(legacy,false);
-    archive.researchFormat=version>=5;archive.vehicleFormat=version>=6;archive.exclusiveResearchFormat=false;archive(world,clock);const auto bytes=legacy.str();
+    archive.researchFormat=version>=5;archive.vehicleFormat=version>=6;archive.exclusiveResearchFormat=false;archive.strategyFormat=false;archive(world,clock);const auto bytes=legacy.str();
     const auto legacyPath=output/("research-format"+std::to_string(version)+".h5save");
     {std::ofstream file(legacyPath,std::ios::binary);file<<"HOI5_SAVE\n"<<version<<' '<<std::quoted(std::string(gameVersion))<<' '<<world.campaignSeed<<' '<<clock.elapsedHours<<' '<<std::quoted(std::string(world.countryNames[0]))<<' '<<bytes.size()<<' '<<hoi5::save::hash(bytes)<<'\n';file.write(bytes.data(),bytes.size());}
     const auto migrated=hoi5::save::readGame(legacyPath,clock);

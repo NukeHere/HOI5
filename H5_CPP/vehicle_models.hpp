@@ -2,6 +2,7 @@
 #include "research_models.hpp"
 #include <stdexcept>
 #include <tuple>
+#include <cstdlib>
 
 namespace hoi5 {
 enum class VehicleKind { tank, ifv, airborne, apc };
@@ -69,6 +70,17 @@ inline VehicleRecipe makeVehicleRecipe(int id,int parent,std::string name,const 
     r.work=size*(5.+d.armor+d.engine+d.gun)+d.atgm+d.roof;
     return r;
 }
+inline const VehiclePerformance& baselineVehiclePerformance(VehicleKind kind) {
+    static const std::array<VehiclePerformance,4> values=[] {
+        std::array<VehiclePerformance,4> result;
+        for(int i=0;i<4;++i) {
+            VehicleDesign design;design.kind=VehicleKind(i);
+            result[i]=makeVehicleRecipe(1,0,"base",design,ResearchState{}).stats;
+        }
+        return result;
+    }();
+    return values[std::size_t(kind)];
+}
 struct VehicleModelRegistry {
     int nextId=1;
     std::vector<VehicleRecipe> recipes;
@@ -79,6 +91,11 @@ struct VehicleModelRegistry {
         recipes.push_back(std::move(recipe));return nextId++;
     }
     const VehicleRecipe* find(int id) const {
+        // IDs are append-only in normal campaigns. Retain the linear fallback
+        // for sparse imported/test registries without changing serialized data.
+        static const bool legacyLookup=std::getenv("HOI5_LEGACY_VEHICLE_LOOKUP")!=nullptr;
+        if(!legacyLookup && id>0 && std::size_t(id)<=recipes.size() && recipes[std::size_t(id)-1].id==id)
+            return &recipes[std::size_t(id)-1];
         for(const auto& r:recipes)if(r.id==id)return &r;
         return nullptr;
     }
