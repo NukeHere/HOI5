@@ -155,7 +155,8 @@ inline ProductionPlan startingProductionPlan(double power) {
 // National demand closure: quantities are monthly; transient orders are amortized by caller.
 // Rebuild from end uses, rather than growing assignments or reading legacy tile sectors.
 inline ProductionPlan demandProductionPlan(double power,const Production& passive,
-                                           Stockpile endUse,const Stockpile& stocks,const Stockpile& recurrentSales = {}) {
+                                           Stockpile endUse,const Stockpile& stocks,const Stockpile& recurrentSales = {},
+                                           const std::set<std::string_view>& known = {}) {
     // Reserves and one-off orders may be postponed while stocks cover them; recurring
     // civilian upkeep below is never mistaken for another stock-replenishment order.
     for(auto& [key,amount]:endUse) amount=std::max(0.,amount+(amount*.5-value(stocks,key))/3.);
@@ -176,7 +177,7 @@ inline ProductionPlan demandProductionPlan(double power,const Production& passiv
         for(auto [key,amount]:stage.outputs) baseOutput[key]+=amount*std::clamp(supported,0.,1.);
     }
     const auto close=[&](const Stockpile& use) {
-        return productionGraph().close(use,baseOutput);
+        return productionGraph().close(use,baseOutput,known);
     };
     const auto sum=[](const Stockpile& powers){double total=0.;for(auto [key,amount]:powers) total+=amount;return total;};
     const auto wanted=close(endUse);Stockpile assigned=wanted;
@@ -218,6 +219,23 @@ inline ProductionPlan demandProductionPlan(double power,const Production& passiv
     return result;
 }
 
+inline ProductionPlan initialNationalProductionPlan(const Production& passive,const Stockpile& reserves,Stockpile militaryDemand) {
+    constexpr std::pair<std::string_view,double> foundation[]{
+        {"steel",.22},{"chemicals",.12},{"copper_wire",.12},{"machinery",.12},
+        {"construction_goods",.12},{"consumer_goods",.16},{"fertilizer",.07},{"electronics",.07}
+    };
+    const double foundationPower=passive.totalPower*.20;
+    auto plan=demandProductionPlan(passive.totalPower-foundationPower,passive,std::move(militaryDemand),reserves);
+    for(const auto& [key,share]:foundation) {
+        const double power=foundationPower*share;
+        if(power<=0.)continue;
+        const auto line=std::ranges::find(plan,key,&ProductionAssignment::recipe);
+        if(line==plan.end())plan.push_back({key,power});
+        else line->power+=power;
+    }
+    return plan;
+}
+
 inline bool setProductionPower(ProductionPlan& plan,std::string_view id,double power) {
     const auto* recipe = productionRecipe(id);
     if (!recipe || recipe->building != industry || !std::isfinite(power) || power < 0) return false;
@@ -233,7 +251,8 @@ template<class Tile>
 Production buildProduction(const std::vector<Tile>& tiles, int size, int country, double population,
                            const std::set<std::string_view>& technologies,
                            const ProductionPlan* plan = nullptr,double efficiency = 1.,
-                           const std::vector<int>* territory=nullptr,const std::vector<int>* offshore=nullptr) {
+                           const std::vector<int>* territory=nullptr,const std::vector<int>* offshore=nullptr,
+                           const std::function<const Recipe*(std::string_view)>& resolve = productionRecipe) {
     Production result;
     if(territory) {for(int index:*territory) accumulateTileProduction(result,tiles[index],technologies);}
     else for(const auto& tile:tiles) if(tile.owner==country) accumulateTileProduction(result,tile,technologies);
@@ -279,7 +298,7 @@ Production buildProduction(const std::vector<Tile>& tiles, int size, int country
     for (const auto& assignment : plan ? *plan : defaults) {
         ProductionLine line; line.recipe = assignment.recipe;
         line.assignedPower = std::isfinite(assignment.power) ? std::max(0.,assignment.power) : 0.;
-        const auto* recipe = productionRecipe(line.recipe);
+        const auto* recipe = resolve(line.recipe);
         if (!recipe || recipe->building != industry) {
             line.limits.push_back("invalid_recipe"); result.lines.push_back(line); continue;
         }

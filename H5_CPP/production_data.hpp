@@ -42,6 +42,9 @@ inline const Recipe recipes[] = {
     {finished, industry, "machinery", "", 2800, {{"steel",0.9}, {"copper_wire",0.25}, {"chemicals",0.2}}, {{"machinery",1.0}}, "machinery"},
     {finished, industry, "vehicles", "", 1700, {{"steel",0.8}, {"machinery",0.45}, {"refined_fuel",0.2}}, {{"vehicles",1.0}}, "vehicles"},
     {finished, industry, "electronics", "", 1600, {{"copper_wire",0.65}, {"rare_earth_metals",0.12}, {"chemicals",0.25}}, {{"electronics",1.0}}, "electronics"},
+    {semiFinished, industry, "chemicals", "materials2", 900, {{"chemicals",0.9},{"graphite",0.45},{"steel",0.35}}, {{"composite_materials",1.}}, "composite_materials"},
+    {semiFinished, industry, "electronics", "electronics2", 500, {{"electronics",1.3},{"rare_earth_metals",0.30},{"silver",0.10},{"quartz",0.25}}, {{"advanced_electronics",1.}}, "advanced_electronics"},
+    {semiFinished, industry, "electronics", "electronics3", 150, {{"advanced_electronics",2.0},{"rare_earth_metals",0.60},{"gold",0.08},{"quartz",0.4}}, {{"high_speed_electronics",1.}}, "high_speed_electronics"},
     {finished, industry, "construction_materials", "", 4400, {{"steel",0.12}, {"chemicals",0.06}, {"quartz",0.18}}, {{"construction_goods",1.0}}, "construction_goods"},
     {finished, industry, "shipbuilding", "", 800, {{"steel",1.4}, {"machinery",0.65}, {"refined_fuel",0.25}}, {{"ships",1.0}}, "ships"},
     {finished, industry, "military", "", 1600, {{"steel",0.25}, {"machinery",0.08}, {"chemicals",0.12}}, {{"infantry_equipment",1}}, "infantry_equipment"},
@@ -84,9 +87,9 @@ inline const Recipe recipes[] = {
     {finished,industry,"military","",.25,{{"uranium",100},{"electronics",60},{"machinery",20},{"chemicals",100}},{{"nuclear_warhead",1}},"nuclear_warhead"},
     {finished, industry, "military", "", 15, {{"steel",12}, {"machinery",6}, {"electronics",20}, {"chemicals",2.4}}, {{"radar_unit",1}}, "radar_unit"},
 };
-inline const Stockpile lifeSupport = {{"food",8100}, {"consumer_goods",150}, {"construction_goods",100}, {"refined_fuel",260}, {"chemicals",95}, {"vehicles",10}, {"electronics",2}};
-inline const Stockpile cityUpkeep = {{"construction_goods",1185}, {"machinery",120}, {"refined_fuel",260}};
-inline const Stockpile villageUpkeep = {{"construction_goods",350}, {"machinery",45}, {"refined_fuel",80}};
+inline const Stockpile lifeSupport = {{"food",8100}, {"consumer_goods",150}, {"construction_goods",85}, {"refined_fuel",260}, {"chemicals",80.75}, {"vehicles",10}, {"electronics",2}};
+inline const Stockpile cityUpkeep = {{"construction_goods",1007.25}, {"machinery",102}, {"refined_fuel",221}};
+inline const Stockpile villageUpkeep = {{"construction_goods",297.5}, {"machinery",38.25}, {"refined_fuel",68}};
 struct Sector { std::string_view name; std::vector<ResourceWeight> weights; };
 inline const Sector sectors[] = {
     {"metallurgy", {{"iron_ore",1.0}, {"coal",0.8}, {"alloying_additives",0.35}}},

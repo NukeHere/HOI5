@@ -8,7 +8,7 @@ struct Tile {
     int owner = 0;
     bool water = false;
     hoi5::Terrain natural{};
-    double movementCost = 1.;
+    double movementCost = 1., supply = 1.;
     std::array<hoi5::BuildingCoverage,hoi5::buildingCount> buildings{};
     std::vector<hoi5::Deposit> deposits;
     std::vector<std::string_view> industries;
@@ -137,5 +137,92 @@ int main() {
     const auto exportPlan=demandProductionPlan(1000.,{}, {},{{"steel",1e9}},{{"steel",1000.}});
     check(std::ranges::any_of(exportPlan,[](const auto& line){return line.recipe=="steel" && line.power>0;}),
         "recurring commercial orders survive a large inventory");
+    const auto external=[&](int hour,double logistics) {
+        auto infrastructure=tiles;
+        infrastructure[0].buildings[port].area=logistics;
+        std::vector<StartingProfile> profiles(1);
+        profiles[0].scale=1.;
+        profiles[0].budget=1e12;
+        std::vector<Stockpile> stocks(1),storage(1,{{"raw",1e9},{"semi_finished",1e9},{"fuel",1e9}});
+        Market exchange;
+        exchange.contracts={{0,"coal",true,1e6},{0,"iron_ore",true,1e6},{0,"copper_ore",true,1e6},
+            {0,"advanced_electronics",true,100.},{0,"high_speed_electronics",true,100.},{0,"composite_materials",true,100.}};
+        exchange.execute(infrastructure,profiles,stocks,storage,0,[](int,int){return false;},[](int,int){return 0;},
+            [](int){return true;},[](int){return 1.;},Market::weeklyFraction,true,{},hour);
+        double total=0.;
+        for(const auto& [key,amount]:stocks[0])total+=amount;
+        check(value(exchange.externalSupply,"advanced_electronics")>0 &&
+            value(exchange.externalSupply,"advanced_electronics")<=40. &&
+            value(exchange.externalSupply,"high_speed_electronics")==0. &&
+            value(exchange.externalSupply,"composite_materials")==0.,"External advanced material limits");
+        check(value(exchange.externalSupply,"consumer_goods")>0.,
+            "External finished goods should remain available");
+        check(value(exchange.externalSupply,"steel")>0. && value(exchange.externalSupply,"coal")>0.,
+            "External raw materials and semi-finished goods should remain available");
+        return total;
+    };
+    const double quota=external(0,1.);
+    check(close(quota,Market::startingExternalCapacity(1.)*Market::weeklyFraction) &&
+        close(quota,external(0,25.)) && close(.875*quota,external(365*24,25.)) &&
+        close(.75*quota,external(2*365*24,25.)) && close(.625*quota,external(3*365*24,25.)) &&
+        close(.50*quota,external(4*365*24,25.)) && close(.50*quota,external(9*365*24,25.)),"External limits scale with development or decay incorrectly");
+    check(close(Market::externalResourceFactor("oil",4*365*24),.50) &&
+        close(Market::externalResourceFactor("refined_fuel",4*365*24),.50) &&
+        close(Market::externalResourceFactor("tank",4*365*24),.50),"External market categories");
+    auto domestic=[&](int hour) {
+        auto infrastructure=tiles;
+        infrastructure.push_back(infrastructure.front());
+        infrastructure[1].owner=1;
+        std::vector<StartingProfile> profiles(2);
+        for(auto& profile:profiles){profile.scale=1.;profile.budget=1e9;}
+        std::vector<Stockpile> stocks(2),storage(2,{{"finished",1000.}});
+        stocks[1]["consumer_goods"]=100.;
+        Market exchange;
+        exchange.contracts={{0,"consumer_goods",true,100.},{1,"consumer_goods",false,100.}};
+        exchange.execute(infrastructure,profiles,stocks,storage,0,[](int a,int b){return a!=b;},
+            [](int,int){return 0;},[](int){return true;},[](int){return 1.;},1.,true,{},hour);
+        check(exchange.last.fills.size()==1 && exchange.last.fills.front().buyer==0 &&
+            exchange.last.fills.front().seller==1,"External quota affected country-to-country clearing");
+        return exchange.last.fills.front().amount;
+    };
+    check(close(domestic(0),100.) && close(domestic(5*365*24),100.),"Domestic finished-goods trade changed at market closure");
+    const auto shortage=[&](double countrySupply) {
+        MarketRules rules;
+        rules.allowed=[](int a,int b){return a!=b;};
+        rules.priority=[](int,int){return 0;};
+        rules.price=[](auto,int,int){return 1.;};
+        rules.externalPrice=[](auto,bool,int){return 1.;};
+        rules.budget=[](int){return 1e9;};
+        rules.stock=[](int,auto){return 1e9;};
+        rules.freeStorage=[](int,auto){return 1e9;};
+        rules.bucket=storageBucket;
+        rules.externalAccess=[](int){return true;};
+        rules.externalDemand["consumer_goods"]=5000.;
+        rules.externalSupply["consumer_goods"]=2000.;
+        const std::vector<MarketOrder> orders{{0,"consumer_goods",true,9000.},{1,"consumer_goods",true,6000.},
+            {2,"consumer_goods",false,countrySupply}};
+        return clearMarket(orders,rules,1);
+    };
+    const auto scarce=shortage(8000.);
+    check(close(scarce.remaining[0],3000.) && close(scarce.remaining[1],2000.),
+        "Market shortage should deliver the same two thirds of both country orders");
+    const auto supplied=shortage(13000.);
+    check(close(supplied.remaining[0],0.) && close(supplied.remaining[1],0.),
+        "An extra 5000 units should remove the shortage");
+    Market tight,balanced;
+    tight.updatePrices({{0,"consumer_goods",true,15000.},{1,"consumer_goods",false,8000.}},{{"consumer_goods",5000.}});
+    balanced.updatePrices({{0,"consumer_goods",true,15000.},{1,"consumer_goods",false,13000.}},{{"consumer_goods",5000.}});
+    check(tight.demand.at("consumer_goods")==20000. && tight.supply.at("consumer_goods")==13000. &&
+        tight.price("consumer_goods")>balanced.price("consumer_goods"),"Posted market amounts or price response");
+    Production initial;
+    initial.totalPower=320.;
+    initial[upkeep].inputs={{"construction_goods",5000.},{"consumer_goods",3000.}};
+    const auto starter=initialNationalProductionPlan(initial,{},{{"tank",100.}});
+    double allocated=0.;
+    for(const auto& entry:starter)allocated+=entry.power;
+    check(allocated<=initial.totalPower+1e-8,"Initial plan exceeds factory capacity");
+    for(auto key:{"steel","chemicals","copper_wire","machinery","construction_goods","consumer_goods","fertilizer","electronics"})
+        check(std::ranges::any_of(starter,[&](const auto& entry){return entry.recipe==key && entry.power>0.;}),
+            "Initial plan omitted a civilian chain");
     std::cout << "Production capacity, priority, inputs, chains and ownership passed\n";
 }

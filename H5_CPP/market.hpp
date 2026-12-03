@@ -24,6 +24,20 @@ struct Market {
         return key == "food" || key == "construction_goods" || key == "steel" ||
             key == "machinery" || key == "refined_fuel";
     }
+    static bool armyEquipment(std::string_view key) {
+        constexpr std::string_view equipment[]{"tank","old_ifv","old_light_artillery","old_light_aa_artillery","ships",
+            "light_fighter","multirole_fighter","fighter_bomber","cas_aircraft","attack_helicopter","strategic_bomber",
+            "manpads_team","short_range_aa","medium_range_sam","long_range_sam","radar_unit","missile_launcher",
+            "nuclear_warhead"};
+        return std::ranges::find(equipment,key)!=std::end(equipment);
+    }
+    static double startingExternalCapacity(double scale) {
+        return 8000.*std::max(.5,scale);
+    }
+    static double externalTradeFactor(int hours) {
+        return 1.-.5*std::clamp(hours/(4.*365.*24.),0.,1.);
+    }
+    static double externalResourceFactor(std::string_view,int hours) {return externalTradeFactor(hours);}
     static constexpr double weeklyFraction = 7./30.;
     static constexpr double buyMarkup = 1.08, sellMarkdown = .92;
     static constexpr double sellCapacityMultiplier = 2.;
@@ -114,8 +128,8 @@ struct Market {
             const double totalDemand = value(bookDemand,key), totalSupply = value(bookSupply,key);
             const double imbalance = (totalDemand-totalSupply)/std::max(1.,std::min(totalDemand,totalSupply));
             const double cap = MARKET_MAX_WEEKLY_PRICE_MOVE;
-            const double move = std::clamp(imbalance*MARKET_PRICE_ELASTICITY*
-                value(MARKET_RESOURCE_VOLATILITY,key,1),-cap,cap);
+            const double move = cap*std::tanh(imbalance*MARKET_PRICE_ELASTICITY*
+                value(MARKET_RESOURCE_VOLATILITY,key,1)/cap);
             double& shock = shockBook[key];
             shock = std::clamp(shock*MARKET_SHOCK_DECAY + move*std::max(0.,MARKET_SHOCK_FACTOR-1),-cap,cap);
             const double target = baseline*std::max(.25,1+move+shock);
@@ -205,8 +219,14 @@ struct Market {
     void execute(const std::vector<Tile>& tiles,std::vector<StartingProfile>& countries,
                  std::vector<Stockpile>& stocks,const std::vector<Stockpile>& capacities,
                  int rotation,TradeAllowed allowed,TradePriority priority,ExternalAccess externalAccess,ExportLimit exportLimit,
-                 double fraction = weeklyFraction,bool reprice = true,std::span<const double> recoveryCredit = {}) {
+                 double fraction = weeklyFraction,bool reprice = true,std::span<const double> recoveryCredit = {},
+                 int campaignHours = 0,std::function<double(int,std::string_view)> sellable = {},
+                 std::span<const double> startingExternal = {}) {
         const auto monthly = monthlyCapacity(tiles,countries);
+        const auto externalBase=[&](int owner) {
+            if(startingExternal.empty())return startingExternalCapacity(countries[owner].scale);
+            return owner<int(startingExternal.size())?startingExternal[owner]:0.;
+        };
         double externalCapacity = 0;
         std::vector<std::array<double,2>> limits(countries.size());
         std::vector<double> budgets;
@@ -215,8 +235,7 @@ struct Market {
             const double limit = monthly[i]*fraction;
             limits[i] = {sellCapacityMultiplier*limit*exportLimit(int(i)),limit};
             if (externalAccess(int(i)))
-                externalCapacity += (1+sellCapacityMultiplier*std::clamp(exportLimit(int(i)),0.,1.))*
-                    monthly[i]*weeklyFraction;
+                externalCapacity += 3.*externalBase(int(i))*weeklyFraction;
             budgets.push_back(std::max(0.,countries[i].budget));
             for (const auto& [bucket,amount] : capacities[i]) availableStorage[i][bucket] = amount;
             for (const auto& [key,amount] : stocks[i]) availableStorage[i][storageBucket(key)] -= amount;
@@ -235,7 +254,7 @@ struct Market {
                 std::max(0.,recoveryCredit[i]-creditUsed[i]) : 0.;
             double amount = std::min(contract.amount*fraction,capacity);
             amount = contract.buy ? std::min({amount,space,(budgets[i]+credit)/purchasePrice})
-                                  : std::min(amount,value(stocks[i],key));
+                                  : std::min(amount,sellable?std::min(value(stocks[i],key),sellable(i,key)):value(stocks[i],key));
             if (amount <= 0) continue;
             orders.push_back({i,key,contract.buy,amount});
             capacity -= amount;
@@ -248,17 +267,27 @@ struct Market {
         }
         Stockpile weeklyQuota, quota;
         for (const auto& [key, basePrice] : TRADE_BASE_PRICES) {
-            weeklyQuota[key] = std::max(750.,externalCapacity*std::max(.05,value(MARKET_RESOURCE_RARITY,key,.45))*.55);
+            const double startingQuota=externalCapacity*std::max(.05,value(MARKET_RESOURCE_RARITY,key,.45))*.55;
+            const double quotaLimit=key=="advanced_electronics"?std::min(40.,startingQuota*.03):
+                key=="high_speed_electronics" || key=="composite_materials"?0.:startingQuota;
+            weeklyQuota[key] = quotaLimit*externalResourceFactor(key,campaignHours);
             quota[key] = weeklyQuota[key]*fraction/weeklyFraction;
         }
         if (reprice) {
-            updatePrices(orders,weeklyQuota);
-            updateCountryPrices(orders,weeklyQuota,int(countries.size()),allowed,externalAccess);
+            auto posted=normalizedContracts();
+            std::erase_if(posted,[&](const auto& order){return order.country>=int(countries.size());});
+            for(auto& order:posted)order.amount*=weeklyFraction;
+            updatePrices(posted,weeklyQuota);
+            updateCountryPrices(posted,weeklyQuota,int(countries.size()),allowed,externalAccess);
         }
         MarketRules rules;
         rules.allowed = allowed;
         rules.priority = priority;
         rules.externalAccess = externalAccess;
+        rules.externalLimit = [&](int owner,bool buy) {
+            return externalBase(owner)*fraction*externalResourceFactor("coal",campaignHours)*
+                (buy?1.:sellCapacityMultiplier*std::clamp(exportLimit(owner),0.,1.));
+        };
         rules.price = [&](auto key,int buyer,int seller) {
             return (countryPrice(buyer,key)+countryPrice(seller,key))*.5;
         };

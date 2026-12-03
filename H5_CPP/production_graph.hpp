@@ -22,7 +22,7 @@ public:
         for(const auto* stock:{&mineWeights,&lifeSupport,&cityUpkeep,&villageUpkeep}) for(auto [k,a]:*stock) ids.try_emplace(k);
         ids.try_emplace("rubber");
         for(auto& [key,id]:ids) {id=keys.size();keys.push_back(key);}
-        for(const auto& r:recipes) if(r.building==industry && r.technology.empty() && !r.outputs.empty()) {
+        for(const auto& r:recipes) if(r.building==industry && !r.outputs.empty()) {
             Node node{&r,{},{}};
             for(auto [k,a]:r.inputs) node.inputs.emplace_back(ids.at(k),a);
             for(auto [k,a]:r.outputs) node.outputs.emplace_back(ids.at(k),a);
@@ -46,10 +46,11 @@ public:
         for(auto [key,a]:stock) if(auto it=ids.find(key);it!=ids.end()) result[it->second]=a;
         return result;
     }
-    Stockpile close(const Stockpile& use,const Stockpile& base) const {
+    Stockpile close(const Stockpile& use,const Stockpile& base,const std::set<std::string_view>& known = {}) const {
         const auto end=values(use),native=values(base);auto demand=end;
         std::vector<double> units(nodes.size());
         const auto count=[&](std::size_t i) {
+            if(!nodes[i].recipe->technology.empty() && !known.contains(nodes[i].recipe->technology))return 0.;
             double n=0.;for(auto [id,a]:nodes[i].outputs) if(a>0) n=std::max(n,std::max(0.,demand[id]-native[id])/a);return n;
         };
         if(acyclic) {

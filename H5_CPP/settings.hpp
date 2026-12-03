@@ -16,6 +16,10 @@ struct Settings {
     float soundVolume = 80, musicVolume = 60;
     bool fullscreen = false;
     int resolution = 1;
+    bool visualLighting = true, movingSun = false, visualWind = true;
+    float sunAngle = .72f;
+    int gpuPreference = 2;
+    int frameLimit = 60;
 };
 
 struct SettingsFiles {
@@ -62,6 +66,12 @@ inline Settings loadSettings(const std::filesystem::path& path,int resolutionCou
     result.musicVolume = float(100*std::clamp(number("music_volume",.6),0.,1.));
     result.fullscreen = field("fullscreen") == "true";
     result.resolution = int(std::clamp(number("resolution_index",1.),0.,double(resolutionCount-1)));
+    result.visualLighting = field("visual_lighting") != "false";
+    result.movingSun = field("moving_sun") == "true";
+    result.visualWind = field("visual_wind") != "false";
+    result.sunAngle = float(std::clamp(number("sun_angle",.72),0.,6.283185307));
+    result.gpuPreference = int(std::clamp(number("gpu_preference",2),0.,2.));
+    result.frameLimit = int(std::clamp(number("frame_limit",60),30.,240.));
     return result;
 }
 
@@ -78,7 +88,13 @@ inline bool saveSettings(const std::filesystem::path& path,const Settings& setti
     output << "{\n  \"sound_volume\": " << settings.soundVolume/100.
            << ",\n  \"music_volume\": " << settings.musicVolume/100.
            << ",\n  \"fullscreen\": " << std::boolalpha << settings.fullscreen
-           << ",\n  \"resolution_index\": " << settings.resolution << "\n}\n";
+           << ",\n  \"resolution_index\": " << settings.resolution
+           << ",\n  \"visual_lighting\": " << settings.visualLighting
+           << ",\n  \"moving_sun\": " << settings.movingSun
+           << ",\n  \"visual_wind\": " << settings.visualWind
+           << ",\n  \"sun_angle\": " << settings.sunAngle
+           << ",\n  \"gpu_preference\": " << settings.gpuPreference
+           << ",\n  \"frame_limit\": " << settings.frameLimit << "\n}\n";
     output.close();
     if (output) {
         std::filesystem::rename(temporary,path,error);

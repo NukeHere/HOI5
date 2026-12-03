@@ -24,9 +24,9 @@ inline const std::vector<ResearchTechnology>& researchCatalog() {
                               std::string description) {
             for(int level=1;level<=levels;++level) {
                 ResearchTechnology t{id+std::to_string(level),name+" "+std::to_string(level),id,
-                    description,group,{},60.+level*40.,1000.*level,level,{}};
+                    description,group,{},60.+level*40.,5000.*level,level,{}};
                 if(id=="concentration" || id=="dispersion")t.exclusiveGroup="industrial_layout";
-                if(id=="nuclear"){t.days=180.+120.*level;t.dailyCost=10000.*level;}
+                if(id=="nuclear"){t.days=180.+120.*level;t.dailyCost=20000.*level;}
                 if(level>1)t.prerequisites.push_back(id+std::to_string(level-1));
                 result.push_back(std::move(t));
             }
@@ -61,6 +61,14 @@ inline const std::vector<ResearchTechnology>& researchCatalog() {
         branch("mechanization","Механизация хозяйства",ResearchGroup::industry,2,"Повышение выпуска сельского хозяйства.");
         branch("farming","Точное земледелие",ResearchGroup::industry,1,"Дополнительный урожай и экономия удобрений.");
         branch("forts","Укрепления",ResearchGroup::industry,2,"Улучшение защиты укреплённых позиций.");
+        branch("airframe","Материалы планера",ResearchGroup::military,3,"Взлётная масса, дальность и манёвренность самолётов.");
+        branch("jetengines","Реактивные двигатели",ResearchGroup::military,3,"Тяга и надёжность авиационной платформы.");
+        branch("twinjets","Двухдвигательная компоновка",ResearchGroup::military,1,"Дополнительный двигатель увеличивает тягу, массу и стоимость.");
+        branch("airborneew","Бортовая РЭБ",ResearchGroup::military,3,"Снижает риск поражения самолёта.");
+        branch("airborneradar","Бортовой радар",ResearchGroup::military,2,"Улучшает обнаружение целей.");
+        branch("avionics","Бортовая электроника",ResearchGroup::military,2,"Позволяет применять более сложные системы вооружения.");
+        branch("airhardpoints","Узлы подвески",ResearchGroup::military,2,"Увеличивает число ракет на самолёте.");
+        branch("airweapons","Интеграция авиационного вооружения",ResearchGroup::military,4,"Ракетное, бомбовое и смешанное вооружение.");
         branch("aviation","Авиация",ResearchGroup::military,3,"Открывает производство новых классов самолётов.");
         branch("helicopters","Ударные вертолёты",ResearchGroup::military,2,"Открывает и удешевляет производство вертолётов.");
         branch("bombs","Авиационные бомбы",ResearchGroup::military,3,"Управляемые, планирующие и специализированные бомбы.");
@@ -97,6 +105,14 @@ inline const std::vector<ResearchTechnology>& researchCatalog() {
         dependency("mechanization1","engines1");dependency("mechanization2","engines2");
         dependency("farming1","mechanization2");dependency("farming1","fertilizers2");dependency("farming1","electronics2");
         dependency("forts1","construction2");dependency("forts2","materials3");
+        dependency("airframe2","materials2");dependency("airframe3","materials3");
+        dependency("jetengines2","engines2");dependency("jetengines3","engines3");
+        dependency("twinjets1","jetengines2");
+        dependency("airborneew2","ew1");dependency("airborneew3","ew2");
+        dependency("airborneradar1","radar1");dependency("airborneradar2","radar2");
+        dependency("avionics2","electronics2");
+        dependency("airhardpoints1","airframe2");dependency("airhardpoints2","airframe3");
+        dependency("airweapons2","missiles1");dependency("airweapons3","bombs2");dependency("airweapons4","avionics2");
         dependency("aviation2","engines2");dependency("aviation3","engines3");
         dependency("helicopters1","engines1");dependency("helicopters2","engines2");
         dependency("bombs1","chemistry1");dependency("bombs2","guidance1");dependency("bombs3","guidance2");
@@ -137,8 +153,19 @@ struct ResearchState {
             (completed.contains(t.id) || std::ranges::any_of(slots,[&](const auto& s){return s.technology==t.id;})))return t.branch;
         return {};
     }
+    bool allTechnologiesCompleted() const {
+        const auto& catalog=researchCatalog();
+        return completed.size()==catalog.size() &&
+            std::ranges::all_of(catalog,[&](const auto& technology){return completed.contains(technology.id);});
+    }
+    void completeTechnologyCatalog() {
+        for(const auto& technology:researchCatalog())completed.insert(technology.id);
+        slots={};
+        exclusiveSelections.clear();
+        industryPolicy=0;
+    }
     bool exclusiveConflict(const std::string& id) const {
-        const auto* t=researchTechnology(id);if(!t || t->exclusiveGroup.empty())return false;
+        const auto* t=researchTechnology(id);if(!t || t->exclusiveGroup.empty() || allTechnologiesCompleted())return false;
         const auto choice=exclusiveSelection(t->exclusiveGroup);return !choice.empty() && choice!=t->branch;
     }
     bool prerequisitesMet(const std::string& id) const {
@@ -185,13 +212,22 @@ struct ResearchState {
         if(index<0 || index>=int(slots.size()))return false;
         slots[index]={};return true;
     }
+    double remainingTime(const ResearchTechnology& technology,double progressHours=0.) const {
+        return std::max(0.,technology.days*24.-progressHours)/(1.+.05*level("science"));
+    }
+    double plannedExpense(double hours) const {
+        double total=0.;
+        for(const auto& slot:slots)if(const auto* technology=researchTechnology(slot.technology))
+            total+=technology->dailyCost*std::min(hours,remainingTime(*technology,slot.hours))/24.;
+        return total;
+    }
     void advance(double hours,double& money) {
         if(!std::isfinite(hours) || hours<=0 || !std::isfinite(money))return;
         for(auto& slot:slots) {
             const auto* t=researchTechnology(slot.technology);if(!t)continue;
             if(money<=0){slot.fundingPaused=true;continue;}
             const double speed=1.+.05*level("science");
-            const double step=std::min(hours,std::max(0.,t->days*24-slot.hours)/speed);
+            const double step=std::min(hours,remainingTime(*t,slot.hours));
             const double affordable=std::min(step,std::max(0.,money)*24/t->dailyCost);
             money=std::max(0.,money-affordable*t->dailyCost/24);
             slot.hours+=affordable*speed;slot.fundingPaused=affordable+1e-8<step;
@@ -217,6 +253,9 @@ inline std::string researchEffectText(const ResearchTechnology& t) {
     if(t.branch=="metallurgy")return "Расход сырья при производстве стали −"+percent(4)+".";
     if(t.branch=="forts")return "Защитный бонус укреплений +"+percent(10)+".";
     if(t.branch=="science")return "Скорость исследований +"+percent(5)+" при прежних ежедневных расходах.";
+    if(t.id=="materials2")return "Открывает производство композитных материалов для брони и динамической защиты.";
+    if(t.id=="electronics2")return "Открывает производство продвинутой электроники для двигателей и ПТУР.";
+    if(t.id=="electronics3")return "Открывает производство высокоскоростной электроники из продвинутой.";
     if(t.branch=="chassis")return "Разрешает шасси уровня "+std::to_string(t.tier)+" в конструкторе.";
     if(t.branch=="armor")return t.tier==3?"Открывает композитную броню.":t.tier==2?"Открывает усиленную броню.":"Базовая броня боевых машин.";
     if(t.branch=="gun")return t.tier==4?"Открывает улучшенное противотанковое орудие.":t.tier==3?"Открывает противотанковое орудие.":t.tier==2?"Открывает улучшенное орудие.":"Базовое орудие боевых машин.";

@@ -7,7 +7,7 @@
 #endif
 // Full world snapshots. Snapshots are little-endian IEEE754, with a checksum before deserialization.
 namespace hoi5::save {
-inline constexpr unsigned formatVersion=8;
+inline constexpr unsigned formatVersion=14;
 struct Info {std::filesystem::path path;std::string version,country;unsigned format{},seed{};int hours{};std::uint64_t length{},checksum{};std::string error;};
 inline std::uint64_t hash(std::string_view bytes) {std::uint64_t result=14695981039346656037ull;for(unsigned char c:bytes){result^=c;result*=1099511628211ull;}return result;}
 inline Info header(std::istream& in,const std::filesystem::path& path) {
@@ -39,8 +39,14 @@ inline World readGame(const std::filesystem::path& path,SimulationClock& clock) 
  std::string bytes(info.length,'\0');input.read(bytes.data(),bytes.size());
  if(!input || input.peek()!=std::char_traits<char>::eof() || hash(bytes)!=info.checksum)throw std::runtime_error("Damaged save file");
  const auto decode=[&](bool legacy) {
- std::stringstream payload(bytes,std::ios::in|std::ios::out|std::ios::binary);Archive archive(payload,true);archive.legacyWorld=legacy;archive.demographicFormat=info.format>=3;archive.strategicFormat=info.format>=4;archive.researchFormat=info.format>=5;archive.vehicleFormat=info.format>=6;archive.exclusiveResearchFormat=info.format>=7;archive.strategyFormat=info.format>=8;World candidate;SimulationClock candidateClock;archive(candidate,candidateClock);
+ std::stringstream payload(bytes,std::ios::in|std::ios::out|std::ios::binary);Archive archive(payload,true);archive.legacyWorld=legacy;archive.demographicFormat=info.format>=3;archive.strategicFormat=info.format>=4;archive.researchFormat=info.format>=5;archive.vehicleFormat=info.format>=6;archive.exclusiveResearchFormat=info.format>=7;archive.strategyFormat=info.format>=8;archive.visualFormat=info.format>=9;archive.vehicleMarketFormat=info.format>=10;archive.aircraftModelsFormat=info.format>=12;World candidate;SimulationClock candidateClock;archive(candidate,candidateClock);
  if(payload.peek()!=std::char_traits<char>::eof() || candidate.size<1 || candidate.size>150 || candidate.tiles.size()!=std::size_t(candidate.size*candidate.size) || candidate.profiles.empty() || candidate.profiles.size()>30 || candidate.controlledCountry<0 || candidate.controlledCountry>=int(candidate.profiles.size()) || candidateClock.speed<1 || candidateClock.speed>5)throw std::runtime_error("Invalid saved world");
+ if(info.format>=9){
+  if(candidate.visualState.nextId==0||candidate.visualState.effects.size()>128||candidate.visualState.scars.size()>candidate.tiles.size())throw std::runtime_error("Invalid saved visual state");
+  const auto valid=[&](const auto& event){return event.id>0&&event.id<candidate.visualState.nextId&&event.kind>=1&&event.kind<=3&&std::isfinite(event.birth)&&event.birth>=0&&std::isfinite(event.position.x)&&std::isfinite(event.position.y)&&event.position.x>=-100&&event.position.y>=-100&&event.position.x<candidate.size*70.+100&&event.position.y<candidate.size*60.+100;};
+  for(const auto& [tile,events]:candidate.visualState.scars){if(tile<0||tile>=int(candidate.tiles.size()))throw std::runtime_error("Invalid saved scar tile");for(const auto& event:events)if(!valid(event))throw std::runtime_error("Invalid saved ground scar");}
+  for(const auto& event:candidate.visualState.effects)if(!valid(event))throw std::runtime_error("Invalid saved blast effect");
+ }
  for(auto& d:candidate.divisions)if(!candidate.contains(d.q,d.r)||d.owner<0||d.owner>=int(candidate.profiles.size()))throw std::runtime_error("Invalid saved division");
  if(info.format>=4) {
   const auto validTile=[&](int tile){return tile>=0 && tile<int(candidate.tiles.size());};
@@ -136,6 +142,9 @@ inline World readGame(const std::filesystem::path& path,SimulationClock& clock) 
     throw std::runtime_error("Invalid saved player objective");
  }
  candidate.validateResearchVehicles();candidate.ensureResearch();
+ if(info.format>=6 && info.format<11 && candidate.controlledCountry>=0 &&
+    candidate.controlledCountry<int(candidate.vehicleCountries.size()) &&
+    !candidate.vehicleCountries[candidate.controlledCountry].lines.empty())candidate.rebuildEconomy();
  candidate.saveBacking=archive.backing;clock=candidateClock;return candidate;
  };
  if(info.format==1){try{return decode(false);}catch(const std::exception&){return decode(true);}}

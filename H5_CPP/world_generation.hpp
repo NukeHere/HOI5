@@ -95,14 +95,14 @@ class WorldGenerator {
         return sum;
     }
 
-    double temperature(int q, int r, double elevation) {
+    double temperature(double q, int r, double elevation) {
         const double period = 2. * size / 15;
         const double variation = noise(q * 3 / period, r * 3 / period, 2, 550);
         const double base = .5 + noise(q / period, r / period, .5, 500) * .5;
         return std::clamp((base + variation * .6) * (1 - elevation * .4), .15, .85);
     }
 
-    double moisture(int q, int r, double elevation) {
+    double moisture(double q, int r, double elevation) {
         const double period = 2. * size / 20;
         double base = (noise(q / period, r / period, 1, 400) + 1) / 2;
         const double detail = (noise(q * 2 / period, r * 2 / period, 1.5, 450) + 1) / 2;
@@ -118,8 +118,21 @@ public:
 
     Terrain generate(int q, int r) {
         const double period = 2. * size / (25 * (1.1 - .2));
-        double elevation = std::clamp(.4 + 1.2 * .8 * noise(q / period, r / period, 1.5, 0), 0., 1.);
-        const double x = 1.5 * q / size, y = 1.5 * r / size;
+        // Use the physical staggered coordinate, not a zigzag rectangular grid.
+        const double column=q+.5*(r&1);
+        const double continent=noise(column/size,r/double(size),2.1,710);
+        double elevation = std::clamp(.43 + .60*noise(column / period, r / period, 1.5, 0)+continent*.48, 0., 1.);
+        // Broad seeded basins produce seas; fine relief retains smaller lakes.
+        for(unsigned basinIndex=0;basinIndex<2;++basinIndex){
+            std::uint32_t h=seed^(0x9e3779b9u*(basinIndex+1));
+            const auto random=[&](){h^=h<<13;h^=h>>17;h^=h<<5;return h/4294967295.;};
+            const double cx=(.15+.7*random())*size,cy=(.15+.7*random())*size;
+            const double rx=(.13+.08*random())*size,ry=(.13+.08*random())*size;
+            const double d=std::pow((column-cx)/rx,2)+std::pow((r-cy)/ry,2);
+            elevation-=.36*std::exp(-d*1.6);
+        }
+        elevation=std::clamp(elevation,0.,1.);
+        const double x = 1.5 * column / size, y = 1.5 * r / size;
         double ridge = ((noise(x, y, 2, 300) + noise(x * 2, y * 2, 4, 350)) / 2 + 1) / 2;
         const double direction = std::abs(noise(x + 10, y, 1, 380) * noise(x, y + 10, 1, 380)) * 2;
         ridge *= .7 + direction * .3;
@@ -129,9 +142,9 @@ public:
         const double basin = (noise(x * 2, y * 2, 2, 650) + 1) / 2;
         const double feature = (noise(x * 4, y * 4, 3, 600) + 1) / 2;
         const bool lake = elevation > .25 && elevation < .25 + .4 * .3
-            && temperature(q, r, elevation) >= .2 && basin * feature > 1 - .4 * .7;
+            && temperature(column, r, elevation) >= .2 && basin * feature > 1 - .4 * .7;
         if (lake) elevation = .25 - .02;
-        Terrain tile{elevation, ridge, moisture(q, r, elevation), temperature(q, r, elevation), lake};
+        Terrain tile{elevation, ridge, moisture(column, r, elevation), temperature(column, r, elevation), lake};
         tile.initializeCovers();
         return tile;
     }

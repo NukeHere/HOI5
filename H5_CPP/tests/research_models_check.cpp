@@ -29,7 +29,9 @@ int main() {
         double budget=0;r.advance(24,budget);
         check(r.slots[0].fundingPaused && r.slots[0].hours==0,"Funding pause");
         budget=-500;r.advance(24,budget);check(budget==-500,"Research erased treasury debt");
-        budget=1000;r.advance(24,budget);
+        check(researchTechnology("electronics1")->dailyCost==5000. && r.plannedExpense(720.)==150000.,
+            "Base research and budget projection disagree");
+        budget=researchTechnology("electronics1")->dailyCost;r.advance(24,budget);
         check(r.slots[0].hours==24 && budget==0,"Research payment");
         check(!r.start(0,"materials1"),"Replacement without confirmation");
         check(r.start(0,"materials1",true) && r.slots[0].hours==0,"Replacement reset");
@@ -43,6 +45,24 @@ int main() {
         const int modern=registry.create("Т-1М",upgraded,r,old);
         check(registry.find(old)->design.armor==1,"Editing changed existing model");
         check(registry.find(modern)->money>registry.find(old)->money,"Upgrade price");
+        const auto modernRecipe=registry.find(modern);
+        check(modernRecipe->work>registry.find(old)->work && modernRecipe->resources.contains("advanced_electronics") &&
+            modernRecipe->resources.contains("high_speed_electronics"),"Modern modules must require specialized inputs and more work");
+        const auto legacyRecipe=makeVehicleRecipe(modern,old,"old costs",upgraded,r,true);
+        check(!legacyRecipe.resources.contains("high_speed_electronics") && legacyRecipe.work<modernRecipe->work,
+            "Legacy blueprint cost compatibility");
+        auto reinforced=base;
+        reinforced.chassis=2;
+        const auto stronger=makeVehicleRecipe(102,old,"Chassis II",reinforced,r);
+        const auto former=makeVehicleRecipe(102,old,"Legacy chassis II",reinforced,r,false,true);
+        const auto& original=*registry.find(old);
+        check(stronger.stats.frontArmor>original.stats.frontArmor && stronger.stats.speed>original.stats.speed &&
+            stronger.work>original.work && stronger.resources.at("steel")>original.resources.at("steel") &&
+            former.stats.frontArmor==original.stats.frontArmor,"Chassis II should give a tradeoff and retain legacy formulas");
+        ResearchState full;
+        full.completeTechnologyCatalog();
+        check(full.allTechnologiesCompleted() && !full.exclusiveConflict("concentration1") &&
+            !full.exclusiveConflict("dispersion1"),"Sandbox research should unlock both policy branches");
         VehicleInventory mixed;mixed.models={{old,228},{modern,12}};
         auto stats=vehicleContribution(registry,mixed,VehicleKind::tank,240);
         const double expected=registry.find(old)->stats.frontArmor*.95+registry.find(modern)->stats.frontArmor*.05;

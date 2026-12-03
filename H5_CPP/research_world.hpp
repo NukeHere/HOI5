@@ -1,5 +1,7 @@
 // Included inside World: simulation integration for national research and vehicle models.
     void ensureResearch() {
+        if(startingExternalTrade.empty())for(const auto& profile:profiles)
+            startingExternalTrade.push_back(hoi5::Market::startingExternalCapacity(profile.scale));
         const auto before=research.size();research.resize(profiles.size());vehicleCountries.resize(profiles.size());
         for(std::size_t i=before;i<research.size();++i)
             research[i].completed={"electronics1","materials1","chemistry1","engines1","chassis1","armor1","gun1","aviation1","bombs1"};
@@ -139,7 +141,17 @@
             d.topAttack=d.atgm>0 && researchLevel(owner,"topattack")>0;
             if(d.kind==hoi5::VehicleKind::airborne){d.armor=1;d.roof=std::min(1,d.roof);d.gun=std::min(2,d.gun);}
             if(d.kind==hoi5::VehicleKind::apc)d.gun=1;
-            if(hoi5::value(stockpiles[owner],"electronics")<20){d.atgm=0;d.topAttack=false;}
+            const bool advanced=research[owner].completed.contains("electronics2");
+            const bool highSpeed=research[owner].completed.contains("electronics3");
+            if(!advanced || hoi5::value(stockpiles[owner],"electronics")<20){d.atgm=0;d.topAttack=false;}
+            if(!advanced)d.engine=1;
+            if(!research[owner].completed.contains("materials2"))d.reactive=false;
+            if(!highSpeed) {
+                d.chassis=std::min(d.chassis,2);
+                d.armor=std::min(d.armor,2);
+                d.gun=std::min(d.gun,2);
+                d.topAttack=false;
+            }
             if(hoi5::value(stockpiles[owner],"chemicals")<20){d.reactive=false;d.armor=std::min(2,d.armor);}
             if(!defensive && !offensive && recovery){d.armor=1;d.roof=0;d.atgm=0;d.reactive=false;d.topAttack=false;}
             if(d.chassis==1 && d.engine==1 && d.armor==1 && d.gun==1 && d.roof==0 && !d.atgm && !d.reactive)continue;
@@ -158,6 +170,185 @@
             const double financial=profiles[owner].budget/120.*recipe.work/recipe.money;
             line->power=std::max(0.,std::min(allowance*share,financial));
             if(hoi5::vehicleCount(vehicleModels,country.stock,key)>demand[family]*1.5)line->power=0;
+        }
+    }
+    double untaggedMarketStock(int country,std::string_view family) const {
+        const double total=hoi5::value(stockpiles[country],family);
+        if(std::ranges::find(hoi5::modeledEquipment,family)==hoi5::modeledEquipment.end() || country>=int(vehicleCountries.size()))return total;
+        return std::max(0.,total-hoi5::vehicleCount(vehicleModels,vehicleCountries[country].stock,family));
+    }
+    double vehicleAutomaticPrice(const hoi5::VehicleRecipe& recipe) const {
+        double price=recipe.money+recipe.work*250.;
+        for(const auto& [key,amount]:recipe.resources)price+=amount*market.price(key);
+        double quality=0.;
+        if(hoi5::isAircraftModel(recipe.design.kind)) {
+            hoi5::VehicleDesign basic;
+            basic.kind=recipe.design.kind;
+            const auto stats=hoi5::aircraftModelPerformance(recipe.design), base=hoi5::aircraftModelPerformance(basic);
+            quality=.12*(stats.range/base.range-1.)+.10*(stats.detection/base.detection-1.)+
+                .08*(stats.maneuver/base.maneuver-1.)+.08*(stats.reliability/base.reliability-1.)+
+                .07*(stats.missiles/double(base.missiles)-1.)+.05*(stats.ew-base.ew);
+        } else {
+            const auto& base=hoi5::baselineVehiclePerformance(recipe.design.kind);
+            const auto& stats=recipe.stats;
+            quality=.12*(stats.frontArmor/base.frontArmor-1.)+.09*(stats.frontAttack/base.frontAttack-1.)+
+                .06*(stats.speed/base.speed-1.)+.07*(stats.reliability/base.reliability-1.)+.005*stats.topAttack;
+        }
+        return std::ceil(price*(1.10+std::clamp(quality,-.10,.50)));
+    }
+    int vehicleStock(int seller,int model) const {
+        if(seller<0 || seller>=int(vehicleCountries.size()) || seller>=int(stockpiles.size()))return 0;
+        const auto* recipe=vehicleModels.find(model);
+        if(!recipe)return 0;
+        const auto& stock=vehicleCountries[seller].stock;
+        const auto held=stock.models.find(model);
+        if(held==stock.models.end())return 0;
+        const auto family=hoi5::vehicleFamily(recipe->design.kind);
+        const double tagged=hoi5::vehicleCount(vehicleModels,stock,family);
+        if(tagged<=0)return 0;
+        const double fraction=std::clamp(hoi5::value(stockpiles[seller],family)/tagged,0.,1.);
+        return int(std::clamp(std::floor(held->second*fraction),0.,1e9));
+    }
+    bool listVehicleOffer(int seller,int model,int quantity,double price) {
+        if(quantity<0 || !std::isfinite(price) || price<0 || price>1e12 || quantity>vehicleStock(seller,model))return false;
+        if(quantity==0)vehicleOffers.erase({seller,model});
+        else vehicleOffers[{seller,model}]={quantity,price};
+        return true;
+    }
+    int vehiclePurchaseLimit(int buyer,int seller,int model) const {
+        const auto found=vehicleOffers.find({seller,model});
+        const auto* recipe=vehicleModels.find(model);
+        if(found==vehicleOffers.end() || !recipe || buyer==seller || buyer<0 || buyer>=int(capacities.size()) ||
+           buyer>=int(vehicleCountries.size()) || buyer>=int(profiles.size()) || buyer>=int(stockpiles.size()) ||
+           seller<0 || seller>=int(diplomacy.countries.size()) || diplomacy.countries[seller].exportLimit<=0 ||
+           !diplomacy.tradeAllowed(buyer,seller))return 0;
+        const double price=found->second.price>0?found->second.price:vehicleAutomaticPrice(*recipe);
+        const double space=hoi5::freeStorage(capacities[buyer],stockpiles[buyer],hoi5::vehicleFamily(recipe->design.kind));
+        return int(std::floor(std::max(0.,std::min({double(found->second.quantity),double(vehicleStock(seller,model)),
+            space,profiles[buyer].budget/price}))));
+    }
+    bool buyVehicleOffer(int buyer,int seller,int model,int quantity) {
+        if(quantity<=0 || quantity>vehiclePurchaseLimit(buyer,seller,model))return false;
+        auto found=vehicleOffers.find({seller,model});
+        const auto& recipe=*vehicleModels.find(model);
+        const auto family=hoi5::vehicleFamily(recipe.design.kind);
+        const double price=found->second.price>0?found->second.price:vehicleAutomaticPrice(recipe);
+        const double total=quantity*price;
+        auto& from=vehicleCountries[seller].stock;
+        hoi5::reconcileVehicles(vehicleModels,from,family,hoi5::value(stockpiles[seller],family));
+        auto& to=vehicleCountries[buyer].stock;
+        hoi5::reconcileVehicles(vehicleModels,to,family,hoi5::value(stockpiles[buyer],family));
+        from.models[model]-=quantity;
+        to.models[model]+=quantity;
+        stockpiles[seller][family]-=quantity;
+        stockpiles[buyer][family]+=quantity;
+        profiles[seller].budget+=total;
+        profiles[buyer].budget-=total;
+        if((found->second.quantity-=quantity)==0)vehicleOffers.erase(found);
+        exportRevenueEarned.resize(profiles.size());
+        importMoneySpent.resize(profiles.size());
+        exportRevenueEarned[seller]+=total;
+        importMoneySpent[buyer]+=total;
+        recordFinance(seller,hoi5::FinanceKind::exports,total);
+        recordFinance(buyer,hoi5::FinanceKind::imports,-total);
+        if(seller==controlledCountry)strategyCampaign.playerEquipmentDeliveries.emplace(buyer,model);
+        return true;
+    }
+    const hoi5::VehicleRecipe* aircraftWingModel(const hoi5::AirWing& wing) const {
+        if(airWingModels.empty() || air.wings.empty())return nullptr;
+        // All operational wings belong to the layer. Fixtures may pass an independent wing.
+        const auto address=reinterpret_cast<std::uintptr_t>(&wing);
+        const auto start=reinterpret_cast<std::uintptr_t>(air.wings.data());
+        if(address<start || address-start>=air.wings.size()*sizeof(wing) || (address-start)%sizeof(wing))return nullptr;
+        const auto found=airWingModels.find(int((address-start)/sizeof(wing)));
+        return found==airWingModels.end()?nullptr:vehicleModels.find(found->second);
+    }
+    int deployAircraftModel(int owner,int id,int requested) {
+        const auto* model=vehicleModels.find(id);
+        if(!model || !hoi5::isAircraftModel(model->design.kind) || owner<0 || owner>=int(air.reserves.size()))return -1;
+        const int offered=std::min(requested,vehicleStock(owner,id));
+        if(offered<=0)return -1;
+        const int type=hoi5::aircraftModelType(model->design.kind);
+        auto& reserve=air.reserves[owner][type];
+        const int opening=reserve;
+        reserve=offered;
+        const int wing=air.createWing(tiles,owner,type,offered);
+        reserve=opening;
+        if(wing<0)return -1;
+        const int count=air.wings[wing].count;
+        airWingModels[wing]=id;
+        stockpiles[owner][hoi5::vehicleFamily(model->design.kind)]-=count;
+        vehicleCountries[owner].stock.models[id]-=count;
+        return wing;
+    }
+    int aircraftInterceptorCapacity(const hoi5::AirWing& wing) const {
+        const auto* model=aircraftWingModel(wing);
+        return model && hoi5::aircraftTypes[wing.type].airSuperiority?wing.count*hoi5::aircraftModelPerformance(model->design).missiles:wing.interceptorCapacity();
+    }
+    void executeVehicleMarket() {
+        std::vector<std::array<double,hoi5::modeledEquipment.size()>> demand(profiles.size());
+        const auto demandIndex=[](auto family) {
+            return std::size_t(std::ranges::find(hoi5::modeledEquipment,family)-hoi5::modeledEquipment.begin());
+        };
+        for(int country=0;country<int(air.reserves.size());++country)for(int type:hoi5::configuredAircraftTypes)
+            demand[country][demandIndex(hoi5::aircraftTypes[type].key)]=std::max(0.,8.-air.reserves[country][type]);
+        for(const auto& wing:air.wings)if(wing.owner>=0 && wing.owner<int(demand.size()))
+            for(int type:hoi5::configuredAircraftTypes) {
+                auto& needed=demand[wing.owner][demandIndex(hoi5::aircraftTypes[type].key)];
+                needed=std::max(0.,needed-wing.typeCount(type));
+            }
+        for(const auto& unit:divisions)if(unit.owner>=0 && unit.owner<int(demand.size()) && unit.combat.strength>0)
+            for(int i=0;i<2;++i) {
+                const auto family=i==0?"tank":"old_ifv";
+                const double capacity=hoi5::value(unit.design->capacity,family);
+                demand[unit.owner][i]+=std::max(0.,capacity-hoi5::value(unit.supplies,family))+capacity*.2;
+            }
+        for(int country=0;country<int(profiles.size());++country) {
+            if(country==controlledCountry)continue;
+            for(const auto& [model,amount]:vehicleCountries[country].stock.models) {
+                const auto* recipe=vehicleModels.find(model);
+                if(!recipe)continue;
+                const auto family=hoi5::vehicleFamily(recipe->design.kind);
+                const auto i=demandIndex(family);
+                const double surplus=std::max(0.,hoi5::value(stockpiles[country],family)-demand[country][i]*1.5-2.);
+                const int quantity=int(std::min(std::floor(surplus*.25),double(vehicleStock(country,model))));
+                listVehicleOffer(country,model,quantity,0.);
+            }
+        }
+        std::vector<std::pair<int,int>> offers;
+        for(const auto& [key,offer]:vehicleOffers)offers.push_back(key);
+        std::ranges::sort(offers,[&](const auto& a,const auto& b) {
+            const auto evaluation=[&](const auto& key) {
+                const auto* recipe=vehicleModels.find(key.second);
+                if(!recipe)return std::pair{2.,1e12};
+                const double reference=vehicleAutomaticPrice(*recipe);
+                const double manual=vehicleOffers.at(key).price;
+                const double price=manual>0?manual:reference;
+                return std::pair{price/reference,price};
+            };
+            return evaluation(a)<evaluation(b);
+        });
+        for(int buyer=0;buyer<int(profiles.size());++buyer) {
+            if(buyer==controlledCountry)continue;
+            const bool urgent=botAtWar(buyer) || botPreparationTarget(buyer)>=0;
+            double remainingBudget=std::max(0.,profiles[buyer].budget)*(urgent?.08:.025);
+            for(const auto& [seller,model]:offers) {
+                const auto found=vehicleOffers.find({seller,model});
+                const auto* recipe=vehicleModels.find(model);
+                if(found==vehicleOffers.end() || !recipe)continue;
+                const auto family=hoi5::vehicleFamily(recipe->design.kind);
+                const auto i=demandIndex(family);
+                const double needed=std::ceil(std::max(0.,demand[buyer][i]-hoi5::value(stockpiles[buyer],family)));
+                const double reference=vehicleAutomaticPrice(*recipe);
+                const double price=found->second.price>0?found->second.price:reference;
+                if(price>reference*(urgent?1.45:1.10))continue;
+                const int count=int(std::min({needed,std::floor(remainingBudget/price),double(vehiclePurchaseLimit(buyer,seller,model))}));
+                if(buyVehicleOffer(buyer,seller,model,count)) {
+                    remainingBudget-=count*price;
+                    if(hoi5::isAircraftModel(recipe->design.kind) && deployAircraftModel(buyer,model,count)>=0)
+                        demand[buyer][i]=std::max(0.,demand[buyer][i]-count);
+                }
+            }
         }
     }
     void validateResearchVehicles() const {
@@ -180,22 +371,43 @@
             }
         }
         hoi5::ResearchState all;for(const auto& t:hoi5::researchCatalog())all.completed.insert(t.id);
+        if(startingExternalTrade.size()>profiles.size() || std::ranges::any_of(startingExternalTrade,[](double capacity) {
+            return !std::isfinite(capacity) || capacity<0 || capacity>1e9;
+        }))throw std::runtime_error("Invalid saved external market capacity");
         std::set<int> ids;
         for(const auto& model:vehicleModels.recipes) {
             if(!ids.insert(model.id).second || model.id>=vehicleModels.nextId || model.id<1 ||
                (model.parent && (!vehicleModels.find(model.parent) || model.parent>=model.id)))throw std::runtime_error("Invalid saved vehicle identity");
             const auto expected=hoi5::makeVehicleRecipe(model.id,model.parent,model.name,model.design,all);
-            if(model.resources!=expected.resources || model.money!=expected.money || model.work!=expected.work)
-                throw std::runtime_error("Invalid saved vehicle recipe");
-            for(auto field:{&hoi5::VehiclePerformance::softAttack,&hoi5::VehiclePerformance::frontAttack,&hoi5::VehiclePerformance::topAttack,
-                &hoi5::VehiclePerformance::frontPiercing,&hoi5::VehiclePerformance::topPiercing,&hoi5::VehiclePerformance::frontArmor,
-                &hoi5::VehiclePerformance::topArmor,&hoi5::VehiclePerformance::speed,&hoi5::VehiclePerformance::fuel,&hoi5::VehiclePerformance::reliability})
-                if(model.stats.*field!=expected.stats.*field)throw std::runtime_error("Invalid saved vehicle statistics");
+            const auto matches=[&](const auto& recipe) {
+                if(model.resources!=recipe.resources || model.money!=recipe.money || model.work!=recipe.work)return false;
+                for(auto field:{&hoi5::VehiclePerformance::softAttack,&hoi5::VehiclePerformance::frontAttack,&hoi5::VehiclePerformance::topAttack,
+                    &hoi5::VehiclePerformance::frontPiercing,&hoi5::VehiclePerformance::topPiercing,&hoi5::VehiclePerformance::frontArmor,
+                    &hoi5::VehiclePerformance::topArmor,&hoi5::VehiclePerformance::speed,&hoi5::VehiclePerformance::fuel,&hoi5::VehiclePerformance::reliability})
+                    if(model.stats.*field!=recipe.stats.*field)return false;
+                return true;
+            };
+            if(!matches(expected) &&
+               !matches(hoi5::makeVehicleRecipe(model.id,model.parent,model.name,model.design,all,false,true)) &&
+               !matches(hoi5::makeVehicleRecipe(model.id,model.parent,model.name,model.design,all,true)))
+                throw std::runtime_error("Invalid saved vehicle recipe or performance");
+        }
+        for(const auto& [wing,id]:airWingModels) {
+            const auto* model=vehicleModels.find(id);
+            if(wing<0 || wing>=int(air.wings.size()) || !model || !hoi5::isAircraftModel(model->design.kind) ||
+               air.wings[wing].type!=hoi5::aircraftModelType(model->design.kind))
+                throw std::runtime_error("Invalid saved aircraft model assignment");
         }
         const auto inventory=[&](const hoi5::VehicleInventory& stock) {
             for(auto [id,count]:stock.models)if(!vehicleModels.find(id) || !std::isfinite(count) || count<0)
                 throw std::runtime_error("Invalid saved vehicle inventory");
         };
+        for(const auto& [identity,offer]:vehicleOffers) {
+            const auto [seller,model]=identity;
+            if(seller<0 || seller>=int(vehicleCountries.size()) || !vehicleModels.find(model) ||
+               offer.quantity<1 || offer.quantity>1000000000 || !std::isfinite(offer.price) || offer.price<0 || offer.price>1e12)
+                throw std::runtime_error("Invalid saved vehicle offer");
+        }
         for(const auto& country:vehicleCountries) {
             inventory(country.stock);
             for(int id:country.owned)if(!vehicleModels.find(id))throw std::runtime_error("Invalid saved vehicle ownership");
@@ -220,12 +432,42 @@
             if(key==equipment)return hoi5::value(hoi5::TRADE_BASE_PRICES,key);
         return 0;
     }
+    double lineProductionCost(std::string_view key) const {
+        if(const int id=hoi5::vehicleRecipeId(key))
+            if(const auto* model=vehicleModels.find(id)) {
+                if(hoi5::vehicleUpgrade(key))if(const auto* from=hoi5::vehicleUpgradeSource(vehicleModels,*model))
+                    return std::max(0.,model->money-from->money);
+                return model->money;
+            }
+        return equipmentProductionCost(key);
+    }
+    void mergePlayerVehicleLines() {
+        const int owner=controlledCountry;
+        // Countries managed by AI keep their own model selection policy.
+        for(int country=0;country<int(productionPlans.size()) && country<int(vehicleCountries.size());++country) {
+            if(country==owner)continue;
+            std::erase_if(productionPlans[country],[&](const auto& entry) {
+                if(const int id=hoi5::vehicleRecipeId(entry.recipe)) {
+                    if(!hoi5::vehicleUpgrade(entry.recipe) && vehicleCountries[country].owned.contains(id) && vehicleModels.find(id))
+                        vehicleCountries[country].lines.push_back({id,entry.power});
+                    return true;
+                }
+                return false;
+            });
+        }
+        if(owner<0 || owner>=int(productionPlans.size()) || owner>=int(vehicleCountries.size()))return;
+        auto& legacy=vehicleCountries[owner].lines;
+        auto& plan=productionPlans[owner];
+        for(const auto& line:legacy)if(vehicleCountries[owner].owned.contains(line.model) && vehicleModels.find(line.model))
+            plan.push_back({hoi5::vehicleRecipeKey(line.model),line.power});
+        legacy.clear();
+    }
     hoi5::Production fundedProduction(int country,int hours) const {
         auto result=production[country];double money=std::max(0.,profiles[country].budget);
         if(!hoi5::legacyBotFinance() && country!=controlledCountry && fiscalBot(country))
             money=std::min(money,botFiscalEnvelope(country).equipment*hours/720.);
         for(auto& line:result.lines) {
-            const double cost=equipmentProductionCost(line.recipe)*line.plannedUnits*hours/720.;
+            const double cost=lineProductionCost(line.recipe)*line.plannedUnits*hours/720.;
             if(cost<=0)continue;
             const double fraction=std::min(1.,money/cost);money-=cost*fraction;
             if(fraction<1.)line.limits.push_back("treasury");
@@ -242,6 +484,8 @@
         return 1.+.05*researchLevel(country,"organization")+.08*researchLevel(country,"automation")+.04*researchLevel(country,"concentration");
     }
     static std::string recipeResearch(std::string_view key) {
+        if(const auto* recipe=hoi5::productionRecipe(key);recipe && !recipe->technology.empty())
+            return std::string(recipe->technology);
         if(key=="multirole_fighter" || key=="fighter_bomber")return "aviation2";
         if(key=="strategic_bomber")return "strategicair1";
         if(key=="attack_helicopter")return "helicopters1";
@@ -278,15 +522,34 @@
             const auto required=recipeResearch(a.recipe);
             if(!required.empty() && !known.contains(required)){blocked.insert(a.recipe);a.power=0;}
         }
+        std::map<std::string_view,hoi5::Recipe> vehicleRecipes;
+        const auto resolve=[&](std::string_view key)->const hoi5::Recipe* {
+            const int id=hoi5::vehicleRecipeId(key);
+            if(!id)return hoi5::productionRecipe(key);
+            if(country<0 || country>=int(vehicleCountries.size()) || !vehicleCountries[country].owned.contains(id))return nullptr;
+            if(auto existing=vehicleRecipes.find(key);existing!=vehicleRecipes.end())return &existing->second;
+            const auto* vehicle=vehicleModels.find(id);
+            if(!vehicle)return nullptr;
+            const bool upgrade=hoi5::vehicleUpgrade(key);
+            const auto* from=upgrade?hoi5::vehicleUpgradeSource(vehicleModels,*vehicle):nullptr;
+            if(upgrade && !from)return nullptr;
+            hoi5::Recipe recipe{hoi5::finished,hoi5::industry,"military","",1.,{},{{hoi5::vehicleFamily(vehicle->design.kind),1.}},key,
+                vehicle->work*(upgrade?.5:1.)};
+            for(const auto& [material,amount]:vehicle->resources)
+                if(auto stable=hoi5::TRADE_BASE_PRICES.find(material);stable!=hoi5::TRADE_BASE_PRICES.end())
+                    if(const double need=hoi5::vehicleUpgradeMaterial(from,material,amount);need>0.)recipe.inputs[stable->first]=need;
+            if(from)recipe.inputs[hoi5::vehicleRecipeKey(from->id)]=1.;
+            return &vehicleRecipes.emplace(key,std::move(recipe)).first->second;
+        };
         auto result=hoi5::buildProduction(source,mapSize,country,population,known,&assignments,
-            total>0?efficiency*multiplier*ordinary/total:0.,territory,offshore);
+            total>0?efficiency*multiplier*ordinary/total:0.,territory,offshore,resolve);
         for(auto& line:result.lines) {
             if(blocked.contains(line.recipe))line.limits.push_back("technology");
             double input=1.-.03*level("precision");
             if(line.recipe=="steel")input*=1.-.04*level("metallurgy");
             if(line.recipe=="attack_helicopter")input*=1.-.04*std::max(0,level("helicopters")-1);
             if((line.recipe=="light_fighter" || line.recipe=="multirole_fighter" || line.recipe=="fighter_bomber" || line.recipe=="cas_aircraft") && level("aviation")>=3)input*=.96;
-            for(auto& [key,amount]:line.inputs)amount*=input;
+            for(auto& [key,amount]:line.inputs)if(!hoi5::vehicleRecipeId(key))amount*=input;
         }
         auto& passive=result.passive;
         // Refineries are automatic building production, not assignable industry lines.
@@ -299,7 +562,7 @@
         passive[hoi5::agriculture].inputs["fertilizer"]*=1.-.05*level("fertilizers")-.05*level("farming");
         static_cast<std::array<hoi5::ProductionFlows,hoi5::productionStages>&>(result)=passive;
         for(const auto& line:result.lines) {
-            const auto* recipe=hoi5::productionRecipe(line.recipe);if(!recipe)continue;
+            const auto* recipe=resolve(line.recipe);if(!recipe)continue;
             for(auto [key,amount]:line.inputs)result[recipe->stage].inputs[key]+=amount;
             for(auto [key,amount]:line.outputs)result[recipe->stage].outputs[key]+=amount;
         }
@@ -311,8 +574,32 @@
         if(parent && !vehicleCountries[country].owned.contains(parent))throw std::invalid_argument("Чужая модель");
         const int id=vehicleModels.create(std::move(name),design,research[country],parent);
         vehicleCountries[country].owned.insert(id);
-        if(parent)for(auto& line:vehicleCountries[country].lines)if(line.model==parent)line.model=id;
+        if(parent) {
+            for(auto& line:vehicleCountries[country].lines)if(line.model==parent)line.model=id;
+            if(country<int(productionPlans.size()))for(auto& line:productionPlans[country])
+                if(hoi5::vehicleRecipeId(line.recipe)==parent && !hoi5::vehicleUpgrade(line.recipe))line.recipe=hoi5::vehicleRecipeKey(id);
+        }
         return id;
+    }
+    // Temporarily represent old hulls as a distinct stock in the same storage bucket.
+    // Consuming a hull frees its space before the common production step stores outputs.
+    std::map<std::string_view,std::string_view> splitUpgradeStock(int country,const hoi5::Production& model,hoi5::Stockpile& opening) const {
+        std::map<std::string_view,std::string_view> hulls;
+        for(const auto& line:model.lines)if(hoi5::vehicleUpgrade(line.recipe))
+            for(const auto& [key,amount]:line.inputs)if(const int id=hoi5::vehicleRecipeId(key)) {
+                const auto* source=vehicleModels.find(id);
+                if(!source || hulls.contains(key))continue;
+                const auto family=hoi5::vehicleFamily(source->design.kind);
+                const auto& tagged=vehicleCountries[country].stock.models;
+                const auto held=tagged.find(id);
+                const double amountHeld=held==tagged.end()?0.:std::max(0.,held->second);
+                const double generic=std::max(0.,hoi5::value(opening,family));
+                const double moved=std::min(amountHeld,generic);
+                opening[family]-=moved;
+                opening[key]=moved;
+                hulls.emplace(key,family);
+            }
+        return hulls;
     }
     void advanceVehicleProduction(int hours) {
         ensureResearch();

@@ -21,6 +21,10 @@ struct DebugRow { std::string_view label; std::array<std::string_view,3> keys; }
 inline constexpr DebugRow debugRows[] = {
     {"Профайлер F3",{}},
     {"DRAW total",{"draw_total"}},
+    {"  GPU кадр (асинхр.)",{"gpu_frame"}},
+    {"  показ/ожидание кадра",{"window_present"}},
+    {"  native подготовка авиации",{"native_air_prepare"}},
+    {"  native поверхность",{"native_surface"}},
     {"  карта/тайлы",{"world_tiles"}},
     {"  тайловый визуал",{"world_tile_visuals"}},
     {"  границы",{"world_state_borders"}},
@@ -110,8 +114,13 @@ public:
         frames = 0;
     }
 
+    void recordMilliseconds(std::string_view key,double milliseconds){samples[key]+=milliseconds;}
+
     void record(std::string_view key,Clock::time_point since) {
-        samples[key] += std::chrono::duration<double,std::milli>(Clock::now()-since).count();
+        const double milliseconds=std::chrono::duration<double,std::milli>(Clock::now()-since).count();
+        samples[key] += milliseconds;
+        static FILE* slow=[] {const char* path=std::getenv("HOI5_SLOW_STAGES");return path&&*path?std::fopen(path,"w"):nullptr;}();
+        if(slow&&milliseconds>=20){std::fprintf(slow,"%.*s,%.4f\n",int(key.size()),key.data(),milliseconds);std::fflush(slow);}
     }
 
     double average(const DebugRow& row) const {

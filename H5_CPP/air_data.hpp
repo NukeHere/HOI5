@@ -23,7 +23,7 @@ inline constexpr AircraftType aircraftTypes[] = {
     {"strategic_bomber", 18, 2, 0, false, false, true, .16},
 };
 inline constexpr std::string_view aircraftNames[]{
-    "Легкий истребитель","Многоцелевой истребитель","Истребитель-бомбардировщик",
+    "Легкий истребитель","Многоцелевой истребитель","Ударный самолёт",
     "Штурмовик","Ударный вертолет","Стратегический бомбардировщик"
 };
 struct DefenseClass {

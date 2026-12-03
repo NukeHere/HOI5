@@ -35,11 +35,13 @@ struct MarketRules {
     std::function<std::string_view(std::string_view)> bucket;
     std::function<bool(int)> externalAccess;
     Stockpile externalSupply, externalDemand;
+    std::function<double(int,bool)> externalLimit;
 };
 
 inline MarketPlan clearMarket(std::span<const MarketOrder> orders, const MarketRules& rules, int rotation) {
     MarketPlan plan;
     std::map<int,double> wallets;
+    std::map<std::pair<int,bool>,double> externalRemaining;
     std::map<std::pair<int,std::string_view>,double> stocks, storage;
     struct Sides { std::vector<std::size_t> buys, sells; };
     std::map<std::string_view,Sides> resources;
@@ -47,6 +49,7 @@ inline MarketPlan clearMarket(std::span<const MarketOrder> orders, const MarketR
         const auto& order = orders[index];
         plan.remaining.push_back(std::max(0.,order.amount));
         wallets.try_emplace(order.country,rules.budget(order.country));
+        if(rules.externalLimit)externalRemaining.try_emplace({order.country,order.buy},rules.externalLimit(order.country,order.buy));
         stocks.try_emplace({order.country,order.resource},std::max(0.,rules.stock(order.country,order.resource)));
         storage.try_emplace({order.country,rules.bucket(order.resource)},
                             std::max(0.,rules.freeStorage(order.country,order.resource)));
@@ -94,28 +97,87 @@ inline MarketPlan clearMarket(std::span<const MarketOrder> orders, const MarketR
         const auto found = values.find(resource);
         return found == values.end() ? 0. : std::max(0.,found->second);
     };
+    // Each seller shares available stock among compatible buyers in proportion
+    // to their outstanding orders. More restricted routes are settled first.
     for (auto& [resource,sides] : resources) {
-        std::vector<std::pair<std::size_t,std::size_t>> pairs;
-        for (auto buy : sides.buys) for (auto sell : sides.sells)
-            if (rules.allowed(orders[buy].country,orders[sell].country)) pairs.emplace_back(buy,sell);
-        const auto pairRank = [&](const auto& pair) {
-            const int buyer = orders[pair.first].country, seller = orders[pair.second].country;
-            return std::tuple{-rules.priority(buyer,seller),rank[buyer],rank[seller]};
+        struct RouteSet {
+            std::size_t seller;
+            std::vector<std::size_t> buyers;
         };
-        std::stable_sort(pairs.begin(),pairs.end(),[&](const auto& a,const auto& b) { return pairRank(a) < pairRank(b); });
-        for (auto [buy,sell] : pairs)
-            transfer(buy,sell,std::min(plan.remaining[buy],plan.remaining[sell]),
-                rules.price(resource,orders[buy].country,orders[sell].country));
+        std::vector<RouteSet> routes;
+        for(auto seller:sides.sells) {
+            auto& route=routes.emplace_back(RouteSet{seller,{}});
+            for(auto buyer:sides.buys)
+                if(rules.allowed(orders[buyer].country,orders[seller].country))route.buyers.push_back(buyer);
+            std::ranges::sort(route.buyers,[&](auto a,auto b) {
+                const int from=orders[seller].country;
+                return std::pair{-rules.priority(orders[a].country,from),rank[orders[a].country]}<
+                       std::pair{-rules.priority(orders[b].country,from),rank[orders[b].country]};
+            });
+        }
+        std::ranges::sort(routes,[&](const auto& a,const auto& b) {
+            return std::pair{a.buyers.size(),rank[orders[a.seller].country]}<
+                   std::pair{b.buyers.size(),rank[orders[b.seller].country]};
+        });
+        const auto bucket=rules.bucket(resource);
+        for(const auto& route:routes) {
+            const int from=orders[route.seller].country;
+            double remaining=std::min(plan.remaining[route.seller],stocks[{from,resource}]);
+            const auto distribute=[&] {
+                double demand=0.;
+                for(auto buyer:route.buyers) {
+                    const int to=orders[buyer].country;
+                    const double price=rules.price(resource,to,from);
+                    if(price<=0 || !std::isfinite(price))continue;
+                    const double credit=rules.credit?rules.credit(to,resource):0.;
+                    demand+=std::max(0.,std::min({plan.remaining[buyer],storage[{to,bucket}],(wallets[to]+credit)/price}));
+                }
+                if(demand<=1e-9)return;
+                const double share=std::min(1.,remaining/demand);
+                for(auto buyer:route.buyers) {
+                    const int to=orders[buyer].country;
+                    const double price=rules.price(resource,to,from);
+                    if(price<=0 || !std::isfinite(price))continue;
+                    const double credit=rules.credit?rules.credit(to,resource):0.;
+                    const double demand=std::max(0.,std::min({plan.remaining[buyer],storage[{to,bucket}],(wallets[to]+credit)/price}));
+                    remaining-=transfer(buyer,route.seller,demand*share,price);
+                }
+            };
+            distribute();
+        }
+    }
+    const auto externalFill=[&](std::size_t index,double quotaLeft) {
+        const auto& order=orders[index];
+        if(!rules.externalAccess(order.country))return 0.;
+        auto remaining=externalRemaining.find({order.country,order.buy});
+        const double amount=remaining==externalRemaining.end()?quotaLeft:std::min(quotaLeft,remaining->second);
+        const double price=rules.externalPrice(order.resource,order.buy,order.country);
+        const double filled=order.buy?transfer(index,{},amount,price):transfer({},index,amount,price);
+        if(remaining!=externalRemaining.end())remaining->second-=filled;
+        return filled;
+    };
+    for(auto& [resource,sides]:resources) {
         const auto compare = [&](auto a, auto b) { return rank[orders[a].country] < rank[orders[b].country]; };
         std::stable_sort(sides.sells.begin(),sides.sells.end(),compare);
         std::stable_sort(sides.buys.begin(),sides.buys.end(),compare);
-        double demand = quota(rules.externalDemand,resource), supply = quota(rules.externalSupply,resource);
-        for (auto sell : sides.sells)
-            if (rules.externalAccess(orders[sell].country))
-                demand -= transfer({},sell,demand,rules.externalPrice(resource,false,orders[sell].country));
-        for (auto buy : sides.buys)
-            if (rules.externalAccess(orders[buy].country))
-                supply -= transfer(buy,{},supply,rules.externalPrice(resource,true,orders[buy].country));
+        double demand=quota(rules.externalDemand,resource);
+        const double supply=quota(rules.externalSupply,resource);
+        const auto buyable=[&](std::size_t buyer) {
+            const int country=orders[buyer].country;
+            if(!rules.externalAccess(country))return 0.;
+            const double price=rules.externalPrice(resource,true,country);
+            if(price<=0 || !std::isfinite(price))return 0.;
+            const double credit=rules.credit?rules.credit(country,resource):0.;
+            double need=std::min({plan.remaining[buyer],storage[{country,rules.bucket(resource)}],(wallets[country]+credit)/price});
+            if(auto cap=externalRemaining.find({country,true});cap!=externalRemaining.end())
+                need=std::min(need,cap->second);
+            return std::max(0.,need);
+        };
+        double needed=0.;
+        for(auto buyer:sides.buys)needed+=buyable(buyer);
+        const double share=needed>0.?std::min(1.,supply/needed):0.;
+        for(auto buyer:sides.buys)externalFill(buyer,buyable(buyer)*share);
+        for(auto seller:sides.sells)demand-=externalFill(seller,demand);
     }
     return plan;
 }

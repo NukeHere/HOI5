@@ -331,11 +331,11 @@
             for(auto& profile:profiles)profile.population=0.;
             for(const auto& tile:tiles)if(tile.owner>=0)profiles[tile.owner].population+=tile.population;
             demographicEconomyDirty=changed=true;
-            addAirVisual(salvo.owner,salvo.target,salvo.target,5,true);
+            addAirVisual(salvo.owner,salvo.target,salvo.target,5,true,false,2);
         } else {
             salvo.targetObject=strategicObject(strike.order,salvo.target);
             if(!salvo.targetObject.empty())resolveAirImpact(salvo,changed,true);
-            else addAirVisual(salvo.owner,salvo.target,salvo.target,5,true);
+            else addAirVisual(salvo.owner,salvo.target,salvo.target,5,true,false,3);
         }
         const auto after=measure();
         double survivingBatteries=0.;for(const auto& b:strategic.batteries)if(inside(b.tile))survivingBatteries+=b.health;

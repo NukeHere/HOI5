@@ -21,6 +21,18 @@ struct ResearchPanel {
     std::function<double()> treasury;
     std::string switchError;
     std::string hoverTitle,hoverDetail;
+    static std::string dollars(double amount,bool debit=true) {
+        const auto rounded=std::llround(std::abs(amount));
+        const long long divisor=rounded>=1000000?1000000:rounded>=1000?1000:1;
+        std::string number=std::to_string(rounded/divisor);
+        if(rounded%divisor) {
+            auto decimal=std::to_string(divisor+rounded%divisor).substr(1);
+            while(decimal.back()=='0')decimal.pop_back();
+            number+=","+decimal;
+        }
+        const std::string unit=divisor==1000000?" млн":divisor==1000?" тыс.":"";
+        return std::string(debit && rounded?"−":"")+number+unit+" $";
+    }
     void drawSlotTooltip(sf::RenderWindow& target,const sf::Font& font) {
         if(hoverTitle.empty() || !pending.empty())return;
         const auto size=target.getSize();
@@ -135,7 +147,8 @@ struct ResearchPanel {
                 sf::RectangleShape bar({float((width-16)*progress),5});bar.setPosition(rect.position+sf::Vector2f{8,70});bar.setFillColor({112,193,148});target.draw(bar);
                 if(rect.contains(pointer)) {
                     hoverTitle=t->name+" · "+std::to_string(int(progress*100))+"%";
-                    hoverDetail="Осталось "+std::to_string(int(std::ceil((t->days*24-s.hours)/(1.+.05*research.level("science")))))+" ч. · "+std::to_string(int(t->dailyCost))+" / день";
+                    const double remaining=research.remainingTime(*t,s.hours);
+                    hoverDetail=dollars(t->dailyCost)+" / день · осталось "+dollars(remaining*t->dailyCost/24.);
                 }
             }
         }
@@ -201,7 +214,9 @@ struct ResearchPanel {
             details={{x,282},{300,canvas.size.y}};
             const auto hitStart=hits.size();const auto old=ProductionPanel::clip(target,details);
             float y=wrapped(target,font,t->name,{x,286-detailScroll},296,17)+10;
-            text(target,font,std::to_string(int(t->days))+" дней · "+std::to_string(int(t->dailyCost))+" / день",{x,y});y+=30;
+            const double duration=research.remainingTime(*t)/24.;
+            text(target,font,std::to_string(int(std::ceil(duration)))+" дн. · "+dollars(t->dailyCost)+" / день",{x,y});y+=25;
+            text(target,font,"За весь проект  "+dollars(duration*t->dailyCost),{x,y});y+=28;
             y=wrapped(target,font,t->description,{x,y},296)+12;
             y=wrapped(target,font,researchEffectText(*t),{x,y},296)+14;
             text(target,font,"Требуется (+ изучено):",{x,y});y+=27;
@@ -214,7 +229,7 @@ struct ResearchPanel {
                 const ResearchTechnology* root=t;
                 for(const auto& choice:researchCatalog())if(choice.branch==t->branch && choice.tier==1)root=&choice;
                 const double fee=research.exclusiveSwitchFee(root->id);
-                y=wrapped(target,font,"Ветка заблокирована другим направлением. Переход сбросит все его уровни и прогресс. Штраф: "+std::to_string(static_cast<long long>(fee))+".",{x,y+8},296)+12;
+                y=wrapped(target,font,"Ветка заблокирована другим направлением. Переход сбросит все его уровни и прогресс. Штраф: "+dollars(fee)+".",{x,y+8},296)+12;
                 if(research.prerequisitesMet(root->id))button(target,font,{{x,y},{300,36}},"Перейти в эту ветку",[this,id=root->id]{pending="__switch:"+id;switchError.clear();});
                 y+=46;
             }
@@ -238,7 +253,7 @@ struct ResearchPanel {
                 float y=wrapped(target,font,"Перейти на «"+(t?t->name:id)+"»?",{40,300},bounds.size.x-90,19)+12;
                 y=wrapped(target,font,"Все изученные улучшения и незавершённые проекты старой ветки будут сброшены. Исследование в выбранном месте будет заменено.",{40,y},bounds.size.x-90)+10;
                 const double fee=research.exclusiveSwitchFee(id);const double funds=treasury?treasury():0;
-                text(target,font,"Штраф: "+std::to_string(static_cast<long long>(fee))+" (25% стоимости накопленного прогресса). Казна: "+formatAmount(funds),{40,y});y+=32;
+                text(target,font,"Штраф: "+dollars(fee)+" (25% стоимости накопленного прогресса). Казна: "+dollars(funds,false),{40,y});y+=32;
                 if(!switchError.empty()){text(target,font,switchError,{40,y});y+=28;}
                 button(target,font,{{40,y},{230,40}},"Оплатить и перейти",[this,id]{
                     if(switchBranch && switchBranch(slot,id)){pending.clear();switchError.clear();}
