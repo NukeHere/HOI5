@@ -45,7 +45,7 @@ add_test(NAME bot_research_and_vehicle_design COMMAND HOI5 --check-research-bots
 include(FetchContent)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 set(SFML_BUILD_AUDIO ON CACHE BOOL "")
-set(SFML_BUILD_NETWORK OFF CACHE BOOL "")
+set(SFML_BUILD_NETWORK ON)
 FetchContent_Declare(sfml GIT_REPOSITORY https://github.com/SFML/SFML.git
     GIT_TAG 3.0.2 GIT_SHALLOW TRUE GIT_SUBMODULES "")
 # Declare the codecs before SFML so Git can skip unused submodule setup.
@@ -59,6 +59,16 @@ FetchContent_Declare(vorbis GIT_REPOSITORY https://github.com/xiph/vorbis.git
     GIT_TAG v1.3.7 GIT_SHALLOW TRUE GIT_SUBMODULES ""
     PATCH_COMMAND ${CMAKE_COMMAND} -DVORBIS_DIR=<SOURCE_DIR> -P ${FETCHCONTENT_BASE_DIR}/sfml-src/tools/vorbis/PatchVorbis.cmake)
 FetchContent_MakeAvailable(sfml)
+if(BUILD_TESTING)
+    add_executable(lan_session_check H5_CPP/tests/lan_session_check.cpp)
+    target_compile_features(lan_session_check PRIVATE cxx_std_20)
+    target_link_libraries(lan_session_check PRIVATE SFML::Network Threads::Threads)
+    if(MSVC)
+        target_compile_options(lan_session_check PRIVATE /utf-8)
+    endif()
+    add_test(NAME lan_session COMMAND lan_session_check "${CMAKE_CURRENT_BINARY_DIR}/lan-session-test")
+    set_tests_properties(lan_session PROPERTIES TIMEOUT 30)
+endif()
 add_library(hoi5_visual_air STATIC H5_CPP/visual/air_renderer.cpp)
 add_library(hoi5_visual_map STATIC H5_CPP/visual/surface_map.cpp)
 target_compile_features(hoi5_visual_map PUBLIC cxx_std_20)
@@ -92,7 +102,7 @@ target_compile_features(HOI5 PRIVATE cxx_std_20)
 if(MSVC)
     target_compile_options(HOI5 PRIVATE /utf-8)
 endif()
-target_link_libraries(HOI5 PRIVATE SFML::Graphics SFML::Audio Threads::Threads OpenGL::GL hoi5_visual_core hoi5_visual_air hoi5_visual_map)
+target_link_libraries(HOI5 PRIVATE SFML::Graphics SFML::Audio SFML::Network Threads::Threads OpenGL::GL hoi5_visual_core hoi5_visual_air hoi5_visual_map)
 add_custom_command(TARGET HOI5 POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/H5_CPP/visual/shaders" "$<TARGET_FILE_DIR:HOI5>/visual-shaders")
 add_custom_command(TARGET HOI5 POST_BUILD
@@ -101,7 +111,7 @@ if(BUILD_TESTING)
     # Fast integration runner for the same game code, excluded from release builds.
     add_executable(HOI5_research_debug EXCLUDE_FROM_ALL H5_CPP/main.cpp)
     target_compile_features(HOI5_research_debug PRIVATE cxx_std_20)
-    target_link_libraries(HOI5_research_debug PRIVATE SFML::Graphics SFML::Audio Threads::Threads OpenGL::GL hoi5_visual_core hoi5_visual_air hoi5_visual_map)
+    target_link_libraries(HOI5_research_debug PRIVATE SFML::Graphics SFML::Audio SFML::Network Threads::Threads OpenGL::GL hoi5_visual_core hoi5_visual_air hoi5_visual_map)
     add_custom_command(TARGET HOI5_research_debug POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/H5_CPP/visual/shaders" "$<TARGET_FILE_DIR:HOI5_research_debug>/visual-shaders")
     add_custom_command(TARGET HOI5_research_debug POST_BUILD
@@ -282,6 +292,7 @@ if(BUILD_TESTING)
 endif()
 
 add_test(NAME save_game_roundtrip COMMAND HOI5 --check-save-game "${CMAKE_CURRENT_BINARY_DIR}/save-test")
+add_test(NAME lan_world_roundtrip COMMAND HOI5 --check-lan-world "${CMAKE_CURRENT_BINARY_DIR}/lan-world-test")
 
 if(BUILD_TESTING)
     add_executable(ai_air_policy_check H5_CPP/tests/ai_air_policy_check.cpp)
@@ -298,3 +309,13 @@ if(BUILD_TESTING)
     target_compile_features(combat_sampling_check PRIVATE cxx_std_20)
     add_test(NAME bounded_air_combat_sampling COMMAND combat_sampling_check)
 endif()
+
+add_executable(controls_check H5_CPP/tests/controls_check.cpp)
+target_compile_features(controls_check PRIVATE cxx_std_20)
+target_link_libraries(controls_check PRIVATE SFML::Graphics)
+if(MSVC)
+    target_compile_options(controls_check PRIVATE /utf-8)
+endif()
+add_test(NAME controls_configuration COMMAND controls_check "${CMAKE_CURRENT_BINARY_DIR}/controls-test")
+add_test(NAME controls_gameplay COMMAND HOI5 --smoke-visual "${CMAKE_CURRENT_BINARY_DIR}/controls-gameplay.png" hotkeys)
+set_tests_properties(controls_gameplay PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)

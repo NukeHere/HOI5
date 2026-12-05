@@ -69,6 +69,7 @@ inline void productionGlyph(sf::RenderTarget& target,sf::Vector2f p,float size,s
 }
 
 struct ProductionPanel {
+    enum class Edit { add, remove, raisePriority, lowerPriority, setPower, adjustPower };
     struct Hit { sf::FloatRect bounds; std::function<void()> action; std::string help; };
     struct Slider { sf::FloatRect bounds; int line; double maximum; };
     std::vector<Hit> hits;
@@ -81,6 +82,7 @@ struct ProductionPanel {
     double vehiclePrecision{1.};
     std::function<void(const VehicleRecipe&)> editVehicle;
     std::function<void()> changed;
+    std::function<void(Edit,int,std::string_view,double)> remoteEdit;
     std::function<void()> close;
     std::function<void(std::string_view)> designer;
     std::function<std::string(std::string_view)> researchRequirement;
@@ -108,7 +110,8 @@ struct ProductionPanel {
         const double amount = std::nearbyint(std::clamp((x-s.bounds.position.x)/s.bounds.size.x,0.f,1.f)*s.maximum);
         if (s.line == -1) previewPower = amount;
         else if (plan && s.line >= 0 && s.line < int(plan->size()) && (*plan)[s.line].power != amount) {
-            (*plan)[s.line].power = amount; if (changed) changed();
+            if (remoteEdit) remoteEdit(Edit::setPower,s.line,(*plan)[s.line].recipe,amount);
+            else { (*plan)[s.line].power = amount; if (changed) changed(); }
         }
     }
     void updateScroll(float y,bool catalog) {
@@ -238,9 +241,11 @@ struct ProductionPanel {
         if(!plan) return;
         const auto* recipe=productionRecipe(selected);
         if(!selectedVehicle && (!recipe || recipe->building!=industry)) return;
-        plan->push_back({selectedVehicle?vehicleRecipeKey(selectedVehicle,upgradingVehicle):recipe->id,previewPower});
+        const auto key=selectedVehicle?vehicleRecipeKey(selectedVehicle,upgradingVehicle):recipe->id;
+        if (remoteEdit) remoteEdit(Edit::add,0,key,previewPower);
+        else plan->push_back({key,previewPower});
         catalogOpen=confirmDuplicate=false; scroll=maximumScroll+rowHeight;
-        if(changed) changed();
+        if(!remoteEdit && changed) changed();
     }
 
     void draw(sf::RenderWindow& window,const sf::Font& font,const Production& model,ProductionPlan& assignments,
@@ -292,13 +297,27 @@ struct ProductionPanel {
                 button(window,font,"Чертёж",{{right-270,y+10},{84,28}},[this,id=vehicle->id]{
                     if(const auto* model=vehicleRegistry->find(id))editVehicle(*model);
                 });
-            button(window,font,"Вверх",{{right-179,y+10},{64,28}},[this,index] { if(plan && index>0) { moveProductionLine(*plan,index,index-1); if(changed) changed(); } },"Повысить приоритет");
-            button(window,font,"Вниз",{{right-109,y+10},{64,28}},[this,index] { if(plan && index+1<int(plan->size())) { moveProductionLine(*plan,index,index+1); if(changed) changed(); } },"Понизить приоритет");
-            button(window,font,"X",{{right-39,y+10},{28,28}},[this,index] { if(plan && index<int(plan->size())) { plan->erase(plan->begin()+index); if(changed) changed(); } },"Удалить рецепт");
+            button(window,font,"Вверх",{{right-179,y+10},{64,28}},[this,index] {
+                if(!plan || index<=0 || index>=int(plan->size())) return;
+                if(remoteEdit) remoteEdit(Edit::raisePriority,index,(*plan)[index].recipe,0.);
+                else { moveProductionLine(*plan,index,index-1); if(changed) changed(); }
+            },"Повысить приоритет");
+            button(window,font,"Вниз",{{right-109,y+10},{64,28}},[this,index] {
+                if(!plan || index+1>=int(plan->size())) return;
+                if(remoteEdit) remoteEdit(Edit::lowerPriority,index,(*plan)[index].recipe,0.);
+                else { moveProductionLine(*plan,index,index+1); if(changed) changed(); }
+            },"Понизить приоритет");
+            button(window,font,"X",{{right-39,y+10},{28,28}},[this,index] {
+                if(!plan || index>=int(plan->size())) return;
+                if(remoteEdit) remoteEdit(Edit::remove,index,(*plan)[index].recipe,0.);
+                else { plan->erase(plan->begin()+index); if(changed) changed(); }
+            },"Удалить рецепт");
             for(int n=0;n<4;++n) {
                 const int delta=std::array{-10,-1,1,10}[n];
                 button(window,font,delta>0 ? "+"+std::to_string(delta) : std::to_string(delta),{{28+42.f*n,y+54},{38,28}},[this,index,delta] {
-                    if(plan && index<int(plan->size())) { auto& power=(*plan)[index].power; power=std::max(0.,power+delta); if(changed) changed(); }
+                    if(!plan || index>=int(plan->size())) return;
+                    if(remoteEdit) remoteEdit(Edit::adjustPower,index,(*plan)[index].recipe,delta);
+                    else { auto& power=(*plan)[index].power; power=std::max(0.,power+delta); if(changed) changed(); }
                 });
             }
             slider(window,{{212,y+54},{std::max(80.f,width-510),28}},index,line.assignedPower,std::max({1.,model.totalPower,line.assignedPower}));

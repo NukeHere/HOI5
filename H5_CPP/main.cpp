@@ -1,3 +1,4 @@
+#include "controls.hpp"
 #include <SFML/Graphics.hpp>
 #include "terrain_color.hpp"
 #include "visual/surface_map.hpp"
@@ -467,9 +468,19 @@ struct World {
     hoi5::visual::WorldVisualState visualState;
     double airVisualSeconds{};
     std::mt19937 airVisualRandom{8131};
-    void addAirVisual(int owner,int origin,int target,int type,bool impact = false,bool loss = false,int explosionKind=1) {
+    void addAirVisual(int owner,int origin,int target,int type,bool impact = false,bool loss = false,int explosionKind=1,std::optional<sf::Vector2f> impactOffset={}) {
         const double now = airVisualSeconds;
-        if(impact&&size>0&&target>=0&&target<int(tiles.size()))visualState.record(target,hoi5::visual::hexCenter({target%size,target/size}),explosionKind,now);
+        if(impact && !impactOffset) {
+            std::uniform_real_distribution<float> scatter(0.f,1.f);
+            const float angle=scatter(airVisualRandom)*6.2831853f;
+            const float distance=.75f*std::sqrt(scatter(airVisualRandom));
+            impactOffset=sf::Vector2f{std::cos(angle),std::sin(angle)}*distance;
+        }
+        if(impact&&size>0&&target>=0&&target<int(tiles.size())){
+            auto point=hoi5::visual::hexCenter({target%size,target/size});
+            if(impactOffset){point.x+=impactOffset->x*38.;point.y-=impactOffset->y*38.;}
+            visualState.record(target,point,explosionKind,now);
+        }
         std::erase_if(airVisuals,[&](const auto& effect) {
             return now-effect.start >= effect.duration;
         });
@@ -487,7 +498,7 @@ struct World {
         const float duration = impact ? 1.7f :
             (hoi5::aircraftTypes[type].helicopter ? 9.f : 4.5f)/(.85f+.30f*random(airVisualRandom));
         airVisuals.push_back({owner,origin,target,type,impact,loss,now+delay,
-            sf::Vector2f{std::cos(angle),std::sin(angle)}*distance,duration});
+            impactOffset.value_or(sf::Vector2f{std::cos(angle),std::sin(angle)}*distance),duration});
     }
     std::vector<hoi5::AircraftInterceptorSalvo> aircraftInterceptors;
     hoi5::Construction construction;
@@ -507,18 +518,57 @@ struct World {
     std::vector<std::string> researchEconomySignature;
     #include "research_world.hpp"
     unsigned campaignSeed{};
+    bool networkGame{};
+    std::array<bool,30> networkHumans{};
+    struct LanIdentity {
+        std::array<std::string_view,30> countries, rulers;
+        std::array<std::string,30> players;
+    };
+    std::shared_ptr<const LanIdentity> lanIdentity;
+
+    void restoreLanBaseNames(std::array<std::string_view,30>& names,
+                             std::array<std::string_view,30>& leaders) const {
+        if(!lanIdentity) return;
+        for(std::size_t i=0;i<names.size();++i) {
+            const auto& nick=lanIdentity->players[i];
+            if(nick.empty()) continue;
+            if(names[i].data()==nick.data()) names[i]=lanIdentity->countries[i];
+            if(leaders[i].data()==nick.data()) leaders[i]=lanIdentity->rulers[i];
+        }
+    }
+
+    void useLanNicknames(const std::array<std::string,30>& players) {
+        if(lanIdentity && lanIdentity->players==players) return;
+        restoreLanBaseNames(countryNames,rulers);
+        lanIdentity=std::make_shared<const LanIdentity>(LanIdentity{countryNames,rulers,players});
+        for(std::size_t i=0;i<players.size();++i) if(!players[i].empty())
+            countryNames[i]=rulers[i]=lanIdentity->players[i];
+    }
+    bool humanProduction(int country) const {
+        return networkGame ? networkHumans.at(country) : country==controlledCountry;
+    }
     std::shared_ptr<hoi5::save::Backing> saveBacking;
     template<class Archive> void saveFields(Archive& archive) {
-        archive(
-            campaignSeed,armies,supplyBots,botGeography,botHours,botMarketTick,botDailyCursor,botBalanceRefresh,
-            nextBotBalanceRefresh,frontOwnershipChanges,size,capitalQ,capitalR,status,tiles,divisions,
-            bordersChanged,capitals,puppetMasters,pendingSurrender,surrenderResult,countryNames,rulers,civilNames,
+        archive(campaignSeed,armies);
+        archive(supplyBots,botGeography,botHours,botMarketTick,botDailyCursor,botBalanceRefresh,
+            nextBotBalanceRefresh,frontOwnershipChanges,size,capitalQ,capitalR,status);
+        if constexpr (requires { archive.worldTiles(*this); }) archive.worldTiles(*this);
+        else archive(tiles);
+        // A saved country keeps its own identity so the next host can assign
+        // a different player or return the country to a bot.
+        auto savedNames=countryNames, savedRulers=rulers;
+        restoreLanBaseNames(savedNames,savedRulers);
+        archive(divisions,
+            bordersChanged,capitals,puppetMasters,pendingSurrender,surrenderResult,savedNames,savedRulers,civilNames,
             civilWarWarnings,civilWarFactions,civilWarOrigins,lobbyNames,lobbyTeams,lobbyDifficulty,profiles,stockpiles,
-            capacities,discardedStorage,manpowerReserve,training,playerDesigns,nextTrainingId,populationHours,politicsHours,
+            capacities,discardedStorage,manpowerReserve,training,playerDesigns,nextTrainingId,populationHours,politicsHours);
+        if(!lanIdentity) {countryNames=savedNames;rulers=savedRulers;}
+        archive(
             production,productionPlans,productionReports,treasury,market,marketAccessState,marketAccessRevision,botLedger,
             foodDeliveryTotals,completedEconomyProjects,completedBuildingTypes,newBuildingSites,completedBuildingArea,lastEconomicBuildHour,countryBornHour,exportRevenueEarned,
-            importMoneySpent,startingFoodPlacementMs,startingProductionPlanMs,news,economyCurrent,economyPrevious,economyMonth,economyTradeHistory,
-            derivedSupplyCapitals,diplomacy,air,salvos,airVisuals,airVisualSeconds,airVisualRandom,aircraftInterceptors,
+            importMoneySpent,startingFoodPlacementMs,startingProductionPlanMs);
+        archive(news,economyCurrent,economyPrevious,economyMonth,economyTradeHistory);
+        archive(derivedSupplyCapitals,diplomacy,air,salvos,airVisuals,airVisualSeconds,airVisualRandom,aircraftInterceptors,
             construction,battles,nextBattleOrder,groundCombatRandom,combatRandom,difficulty,controlledCountry);
         if(!archive.legacyWorld)archive(constructionNotices,tileStorageSnapshots,humanSupply,humanTradeCapacity,helipadProjects,alliedReviewAfter);
         if(archive.demographicFormat)archive(demographics);
@@ -2501,10 +2551,11 @@ struct World {
         return true;
     }
 
-    bool cancelDivisionOrdersOnTile(const std::set<int>& selection,int tile) {
+    bool cancelDivisionOrdersOnTile(const std::set<int>& selection,int tile,int country = -1) {
+        if (country < 0) country = controlledCountry;
         bool changed = false;
         for (int index : selection) {
-            if (!selectableDivision(controlledCountry,index)) continue;
+            if (!selectableDivision(country,index)) continue;
             auto& unit = divisions[index];
             if (unit.r*size+unit.q != tile || unit.retreating || unit.combat.strength <= 0) continue;
             if (unit.attackRoute) changed |= detachDivisionFromBattle(index);
@@ -2565,10 +2616,11 @@ struct World {
         }
     }
 
-    void orderSelectedDivisions(const std::set<int>& selection,int tile,bool append) {
-        if (tile < 0 || tile >= int(tiles.size()) || cancelDivisionOrdersOnTile(selection,tile)) return;
+    void orderSelectedDivisions(const std::set<int>& selection,int tile,bool append,int country = -1) {
+        if (country < 0) country = controlledCountry;
+        if (tile < 0 || tile >= int(tiles.size()) || cancelDivisionOrdersOnTile(selection,tile,country)) return;
         for (int index : selection) {
-            if (!selectableDivision(controlledCountry,index)) continue;
+            if (!selectableDivision(country,index)) continue;
             auto& unit = divisions[index];
             if (unit.r*size+unit.q == tile || unit.retreating || unit.combat.strength <= 0 ||
                 unit.organization < unit.maxOrganization*.30) continue;
@@ -3240,6 +3292,9 @@ struct World {
 
     bool capitulate(int loser,int winner,bool puppet = false) {
         if (!canCapitulate(loser,winner)) return false;
+        diplomacy.countries[winner].warOutcomeSupport(.08);
+        diplomacy.countries[loser].warOutcomeSupport(-.06);
+        diplomacy.record("Победа в войне: поддержка правительства выросла",winner,loser);
         const auto origin = [&](int country) {
             const auto found = civilWarOrigins.find(country);
             return found == civilWarOrigins.end() ? country : found->second;
@@ -3333,7 +3388,7 @@ struct World {
         news.report(diplomacy.day,"capitulation",std::string(countryNames[loser])+" капитулировала",
             puppet ? "Страна переходит под управление "+std::string(countryNames[winner])+"." :
                 std::string(countryNames[winner])+" получает оставшуюся территорию и 75% запасов.",hoi5::NewsPriority::critical);
-        if (reunification && loser == controlledCountry) controlCountry(winner);
+        if (reunification && loser == controlledCountry && !networkGame) controlCountry(winner);
         if (!reunification && loser == controlledCountry) {
             surrenderResult = {winner,puppet};
             news.report(diplomacy.day,"player_surrender",puppet ? "Государство стало марионеткой" : "Государство аннексировано",
@@ -4132,13 +4187,13 @@ struct World {
         return true;
     }
 
-    bool resolveAirImpact(const hoi5::AirSalvo& salvo,bool& infrastructureChanged,bool includeUnowned=false) {
+    bool resolveAirImpact(const hoi5::AirSalvo& salvo,bool& infrastructureChanged,bool includeUnowned=false,std::optional<sf::Vector2f> impactOffset={}) {
         if (salvo.count <= 0 || salvo.target<0 || salvo.target>=int(tiles.size()) ||
             !(includeUnowned && tiles[salvo.target].owner<0) && !airTargetValid(salvo.owner,salvo.target,salvo.strategic)) return false;
         const bool launcher=hostileMissileBattery(salvo.owner,salvo.target);
         if(launcher)damageMissileBatteries(salvo);
         if(salvo.targetObject=="missile_launcher") {
-            if(launcher)addAirVisual(salvo.owner,salvo.target,salvo.target,salvo.sourceAircraft,true);
+            if(launcher)addAirVisual(salvo.owner,salvo.target,salvo.target,salvo.sourceAircraft,true,false,1,impactOffset);
             return launcher;
         }
         const auto impact = [&] {
@@ -4152,7 +4207,7 @@ struct World {
                     })) bot->recentAirRaids.emplace_back(salvo.target,botHours);
                 }
             }
-            addAirVisual(salvo.owner,salvo.target,salvo.target,salvo.sourceAircraft,true,false,salvo.strategic?3:1);
+            addAirVisual(salvo.owner,salvo.target,salvo.target,salvo.sourceAircraft,true,false,salvo.strategic?3:1,impactOffset);
             return true;
         };
         if(salvo.strategic && salvo.targetObject=="air_defense") {
@@ -4780,7 +4835,10 @@ struct World {
         if (profiles.size() > 1)
             botGeography.build(size,[&](int tile) { return airDefenseWater(tile); },
                 [&](int tile,auto visit) { forFrontNeighbor(tile,visit); });
-        for (int owner = firstBot; owner < int(profiles.size()); ++owner) {
+        for (int owner = firstBot; owner < int(profiles.size()); ++owner) startBot(seed,owner);
+    }
+
+    void startBot(unsigned seed,int owner) {
             hoi5::PythonRandom rng(seed^(owner*1000003u));
             const double nextMicro = 6.*rng.uniform();
             supplyBots.push_back({owner,6.+18.*rng.uniform()});
@@ -4812,7 +4870,6 @@ struct World {
                 if (entry == targets.end()) targets.emplace_back(unit.type,1);
                 else ++entry->second;
             }
-        }
     }
 
     bool startCivilWar(int owner,int faction) {
@@ -10295,6 +10352,12 @@ void box(sf::RenderWindow& window, sf::Vector2f position, sf::Vector2f size,
     window.draw(shape);
 }
 
+void drawMenuButton(sf::RenderWindow& window,sf::FloatRect rect,bool hovered,
+                    sf::Color fill={30,39,50},sf::Color border={92,112,136}) {
+    box(window,rect.position,rect.size,fill,border);
+    if(hovered) box(window,rect.position,rect.size,{110,170,219,46},{157,202,234,98});
+}
+
 void label(sf::RenderWindow& window, const sf::Font& font, const std::string& value,
            sf::Vector2f position, unsigned size = 13,sf::Color color = {224,234,244}) {
     sf::Text text(font, sf::String::fromUtf8(value.begin(), value.end()), size);
@@ -10458,10 +10521,22 @@ void drawFieldHelipad(sf::RenderWindow& target,sf::Vector2f position,sf::Color o
 #include "tests/strategic_journal_check.hpp"
 #include "tests/strategic_interface_check.hpp"
 
+#ifndef HOI5_SIMULATION_DRIVER
+#include "lan_session.hpp"
+#include "lan_world.hpp"
+#include "lan_preferences.hpp"
+#include "autosave.hpp"
+#include "tests/lan_world_check.hpp"
+
 int main(int argc, char** argv) try {
     const auto directory = std::filesystem::absolute(argv[0]).parent_path();
     const auto& source = directory;
     hoi5::loadCountryNames(source/"data");
+    if (argc>=3 && std::string_view(argv[1])=="--check-lan-world") {
+        const int size=argc>3?std::stoi(argv[3]):50;
+        if(size<50 || size>150) return 2;
+        return checkLanWorld(argv[2],size);
+    }
     World world(directory / "reference-map.txt");
     const std::string_view mode = argc > 1 ? argv[1] : "";
     const bool renderBenchmark=mode=="--benchmark-render-save";
@@ -14482,6 +14557,7 @@ int main(int argc, char** argv) try {
         return 1;
     }
     const bool saveFlowSmoke = mode == "--smoke-save-flow";
+    const bool lanClientSmoke = mode == "--smoke-lan-client";
     const bool visualSmoke = mode == "--smoke-visual";
     const bool seedSmoke = mode == "--smoke-seed";
     const bool saveMenuSmoke = mode == "--smoke-save-menu";
@@ -14502,7 +14578,7 @@ int main(int argc, char** argv) try {
     const bool protestSmoke = mode == "--smoke-protests";
     const bool inspectInterface = mode == "--inspect-interface" || protestSmoke;
     const bool inspectNews = mode == "--inspect-news" || inspectInterface;
-    if (!mode.empty() && !saveFlowSmoke && !saveMenuSmoke && !constructionSmoke && !resourcesSmoke && !productionSmoke && !researchSmoke && !tradeSmoke && !wingCreationSmoke && !countrySmoke &&
+    if (!mode.empty() && !lanClientSmoke && !saveFlowSmoke && !saveMenuSmoke && !constructionSmoke && !resourcesSmoke && !productionSmoke && !researchSmoke && !tradeSmoke && !wingCreationSmoke && !countrySmoke &&
         !armySmoke && !warningSmoke && !inspectBattle && !inspectNews && !strategicSmoke &&
         mode != "--smoke-window" && mode != "--smoke-generation" && !renderBenchmark && !visualSmoke && !seedSmoke &&
         !(mode == "--check-settings-window" && argc == 3)) {
@@ -14582,7 +14658,7 @@ int main(int argc, char** argv) try {
     }
     constexpr std::array<sf::Vector2u,5> resolutions{{{1024,768},{1200,800},{1366,768},{1600,900},{1920,1080}}};
     const bool generationSmoke = mode == "--smoke-generation";
-    const bool smoke = saveFlowSmoke || saveMenuSmoke || protestSmoke || mode == "--smoke-window" || generationSmoke || constructionSmoke || resourcesSmoke || productionSmoke || researchSmoke || tradeSmoke ||
+    const bool smoke = lanClientSmoke || saveFlowSmoke || saveMenuSmoke || protestSmoke || mode == "--smoke-window" || generationSmoke || constructionSmoke || resourcesSmoke || productionSmoke || researchSmoke || tradeSmoke ||
         (wingCreationSmoke && !inspectAirPause) || countrySmoke || armySmoke || warningSmoke || strategicSmoke;
     const bool settingsCheck = mode == "--check-settings-window" && argc == 3;
     const auto settingsPaths = hoi5::settingsFiles(directory);
@@ -14591,16 +14667,17 @@ int main(int argc, char** argv) try {
     const int launchGpuPreference=settings.gpuPreference;
     int pendingGpuPreference=launchGpuPreference;
     if(!smoke&&!hoi5::visual::applyGpuPreference(std::filesystem::absolute(argv[0]),settings.gpuPreference))std::cerr<<"Could not apply per-application GPU preference\n";
-    if(renderBenchmark){settings.musicVolume=0;settings.soundVolume=0;settings.fullscreen=false;settings.resolution=2;}
+    if(renderBenchmark){settings.musicVolume=0;settings.soundVolume=0;settings.fullscreen=false;settings.resolution=argc>6?std::clamp(std::atoi(argv[6]),0,4):2;}
     if(visualSmoke&&argc>3&&(std::string_view(argv[3])=="pan1920"||std::string_view(argv[3])=="zoom085"||std::string_view(argv[3])=="zoom250"||std::string_view(argv[3])=="zoomcache")){settings.resolution=4;settings.fullscreen=false;}
     const auto createWindow = [&](sf::RenderWindow& target,int resolution,bool fullscreen) {
         const sf::VideoMode video(resolutions[resolution]);
         const std::string title = "HOI5 "+std::string(gameVersion);
         if (fullscreen) {
             target.create(sf::VideoMode::getDesktopMode(),title,sf::Style::Default,sf::State::Fullscreen);
-            if (target.isOpen()) return true;
+            if (target.isOpen()) {target.setKeyRepeatEnabled(false);return true;}
         }
-        target.create(video,title);
+        target.create(video,title,renderBenchmark?sf::Style::Titlebar|sf::Style::Close:sf::Style::Default);
+        target.setKeyRepeatEnabled(false);
         return false;
     };
     if (inspectInterface && argc >= 3) settings.resolution = std::clamp(std::atoi(argv[2]),0,4);
@@ -14718,11 +14795,64 @@ int main(int argc, char** argv) try {
     sf::Clock weatherMessage;
     bool showWeatherMessage = false;
     bool resumable = false;
-    enum class MenuPage { main, settings, help, saves };
+    enum class MenuPage { main, settings, help, saves, lan };
     MenuPage menuPage = MenuPage::main;
+    hoi5::lan::Session lan{std::string(gameVersion)};
+    hoi5::lan::TextField lanNick,lanAddress;
+    lanAddress.address=true;
+    lanNick.insert(hoi5::lan::unicode(settings.lanNickname));
+    if(lanNick.value.isEmpty()) lanNick.set(sf::String(L"Игрок-")+sf::String(std::to_string(1000+std::random_device{}()%9000)));
+    lanAddress.insert(hoi5::lan::unicode(settings.lanAddress));
+    const auto resumePath=settingsPaths.latest().parent_path()/"last_lan_session.txt";
+    auto lastLanResume=hoi5::lan::readResume(resumePath);
+    int lanField = -1, lanAssignment = -1, lobbyScroll = 0, lanListScroll = 0;
+    bool lanSelectingText=false;
+    enum class Confirmation { none, exitGame, dissolveLobby, startLobby };
+    auto confirmation=Confirmation::none;
+    int pendingAutosave=settings.autosaveInterval;
+    bool lanLoadPending = false, lanStarting = false, lanSeedTerrain = true;
+    std::optional<hoi5::lan::Lobby> soloLobby;
+    std::string soloSeedText;
+    std::optional<World> lanSavedWorld;
+    std::optional<hoi5::SimulationClock> lanSavedClock;
+    auto nextLanSnapshot = hoi5::lan::Clock::time_point{};
+    hoi5::lan::TerrainCache lanTerrain;
+    struct LanReplica {
+        World world;
+        std::shared_ptr<hoi5::SimulationClock> clock;
+        hoi5::lan::TerrainCache terrain;
+        std::shared_ptr<const hoi5::lan::Snapshot> source;
+    };
+    std::future<LanReplica> lanDecoder;
+    std::uint64_t lanEpoch{}, decodingEpoch{};
+    std::shared_ptr<const hoi5::lan::Snapshot> lastAppliedSnapshot;
+    std::optional<World> lanSaveCopy;
+    hoi5::SimulationClock lanSaveClock;
+    std::filesystem::path currentSavePath, pendingSavePath, stagedLanSavePath, defaultCampaignPath;
+    std::future<void> autosave;
+    int autosaveInterval=-1, nextAutosaveHour{};
+    std::string autosaveError;
+    using LanOrder = hoi5::lan::Order;
+    const auto sendLan = [&](const hoi5::lan::Command& order) {
+        if (lan.send(order)) return true;
+        lan.showStatus(!lan.connected()?"Нет связи с хостом":"Не удалось поставить приказ в очередь");
+        return false;
+    };
     float musicVolume = settings.musicVolume, soundVolume = settings.soundVolume;
     int resolution = settings.resolution, pendingResolution = resolution;
     bool graphicsSettings=false;
+    hoi5::Controls controls;controls.decode(settings.controlBindings);
+    hoi5::ControlScreen controlScreen;
+    int lastArmyHotkey=-1;sf::Clock armyHotkeyClock;
+    std::map<int,std::array<int,9>> armyHotkeySlots;
+    unsigned armyHotkeySeed=0;
+    MapLayer previousHotkeyLayer=MapLayer::terrain;
+    int warningHotkey=-1;
+    std::vector<std::pair<int,bool>> rebaseHighlights;
+    bool rebaseHighlightsActive=false;int rebaseHighlightHour=-1;
+    std::set<int> rebaseHighlightSelection;
+
+
     std::string gpuPreferenceStatus;
     bool pendingFullscreen = fullscreen, resolutionOpen = false;
     int activeSlider = -1;
@@ -14898,6 +15028,7 @@ int main(int argc, char** argv) try {
         if (edit != World::AirAreaEdit::remove && !std::ranges::all_of(selectedWings,[&](int index) {
             return world.airWingCanReach(world.air.wings[index],tile);
         })) return false;
+        if(lan.isClient()) return sendLan({LanOrder::targetWing,tile,int(edit),{selectedWings.begin(),selectedWings.end()}});
         bool changed = false;
         for (int index : selectedWings)
             changed |= world.assignAirWingTarget(world.air.wings[index],tile,edit);
@@ -14938,7 +15069,7 @@ int main(int argc, char** argv) try {
         }
         return keys;
     };
-    std::string_view selectedMapResource = resourcesSmoke && mode != "--smoke-resources-goods" ? "coal" : "";
+    std::string selectedMapResource = resourcesSmoke && mode != "--smoke-resources-goods" ? "coal" : "";
     int resourceSources = 0;
     const auto resourceCardRect = [&] {
         return sf::FloatRect({700,144},{228,float(resourcePanelBottom()-202)});
@@ -15026,6 +15157,7 @@ int main(int argc, char** argv) try {
     };
     const auto syncArmySelection = [&] {
         selected = selectedDivisions.empty() ? -1 : *selectedDivisions.begin();
+                            if(selected>=0){selectedWings.clear();selectedWing=-1;aircraftPanel=false;wingAreaMode=wingRebaseMode=false;}
         if (!selectedDivisions.empty()) selectedTiles.clear();
         else {
             activeArmy = -1;
@@ -15149,18 +15281,28 @@ int main(int argc, char** argv) try {
     };
     const auto applyDomesticDecision = [&] {
         switch (countryDetail) {
-            case CountryDetail::exportLimit: countryDecisionError = world.changeMarketPolicy(false,pendingExport); break;
-            case CountryDetail::externalMarket: countryDecisionError = world.changeMarketPolicy(true); break;
-            case CountryDetail::taxDecision: countryDecisionError = world.changeTax(player,domesticGroup,domesticTaxDelta); break;
+            case CountryDetail::exportLimit:
+                countryDecisionError = lan.isClient() ? "Лимит экспорта пока доступен только на хосте" : world.changeMarketPolicy(false,pendingExport);
+                break;
+            case CountryDetail::externalMarket:
+                countryDecisionError = lan.isClient() ? "Внешний рынок пока настраивается на хосте" : world.changeMarketPolicy(true);
+                break;
+            case CountryDetail::taxDecision:
+                countryDecisionError = lan.isClient() ?
+                    (sendLan({LanOrder::tax,domesticGroup,domesticTaxDelta})?"":lan.status) :
+                    std::string(world.changeTax(player,domesticGroup,domesticTaxDelta));
+                break;
             case CountryDetail::programDecision:
-                countryDecisionError = world.changeSupportProgram(player,domesticGroup,supportHours[supportTerm]);
+                countryDecisionError = lan.isClient() ?
+                    (sendLan({LanOrder::support,domesticGroup,supportHours[supportTerm]})?"":lan.status) :
+                    std::string(world.changeSupportProgram(player,domesticGroup,supportHours[supportTerm]));
                 break;
             default: return;
         }
         countryDecisionHits.clear();
         if (!countryDecisionError.empty()) return;
         closeCountryDetail();
-        foreignMessage = "Решение принято";
+        foreignMessage = lan.isClient()?"Решение отправлено":"Решение принято";
         tradeForecast.reset();
         resourceForecast.reset();
         world.updateEconomyHistory(simulation.elapsedHours,simulation.marketTickCount);
@@ -15172,27 +15314,48 @@ int main(int argc, char** argv) try {
     unsigned lobbySeed = 1 + std::random_device{}() % 999999;
     std::string lobbySeedText;
     auto identities = hoi5::countryIdentities(lobbySeed);
-    std::array<std::array<std::string,3>,maxLobbyCountries> lobbyNames{};
-    std::array<int,maxLobbyCountries> lobbyTeams{}, lobbyLevels{}, lobbySlots{};
+    hoi5::lan::Names lobbyNames{};
+    std::array<int,hoi5::lan::maxCountries> lobbyTeams{}, lobbyLevels{}, lobbySlots{};
     lobbyLevels.fill(-1);
     resetLobbySlots(std::span(lobbySlots).first(countries));
     int lobbySelected = -1, lobbyEdit = -1;
     auto spawnTiles = lobbySpawnTiles(sizes[sizeChoice],lobbySeed);
-    const auto previewTerrain = [&] {
-        const int map = sizes[sizeChoice];
+    const auto previewTerrain = [&](int map) {
         hoi5::WorldGenerator terrain(map,lobbySeed);
         std::array<bool,48*48> land{};
-        for (int r = 0; r < 48; ++r) for (int q = 0; q < 48; ++q)
-            land[r*48+q] = terrain.generate(q*(map-1)/47,r*(map-1)/47).water <= .5;
+        for (int r = 0; r < 48; ++r) for (int q = 0; q < 48; ++q) {
+            const int x=q*(map-1)/47,y=r*(map-1)/47;
+            land[r*48+q]=lanSavedWorld ? !lanSavedWorld->tiles[y*map+x].water : terrain.generate(x,y).water<=.5;
+        }
         return land;
     };
-    auto lobbyLand = previewTerrain();
+    auto lobbyLand = previewTerrain(sizes[sizeChoice]);
+    std::optional<std::tuple<int,unsigned,bool>> lanPreview;
     const auto refreshLobbySeed = [&](unsigned value) {
         if(lobbySeed==value)return;
-        lobbySeed=value;identities=hoi5::countryIdentities(value);
-        spawnTiles=lobbySpawnTiles(sizes[sizeChoice],value);lobbyLand=previewTerrain();
+        lobbySeed=value;identities=hoi5::countryIdentities(value,!lan.isHost()&&!lan.isClient());
+        spawnTiles=lobbySpawnTiles(sizes[sizeChoice],value);lobbyLand=previewTerrain(sizes[sizeChoice]);
     };
     sf::String lobbyText;
+    const auto toUtf8 = [](const sf::String& value) {
+        const auto bytes = value.toUtf8();
+        return std::string(bytes.begin(),bytes.end());
+    };
+    const auto commitLanFields = [&] {
+        auto nickname=toUtf8(lanNick.value);
+        const auto first=nickname.find_first_not_of(' ');
+        if(first!=std::string::npos) nickname=nickname.substr(first,nickname.find_last_not_of(' ')-first+1);
+        else nickname.clear();
+        const auto address=toUtf8(lanAddress.value);
+        if((!nickname.empty() && settings.lanNickname!=nickname) || settings.lanAddress!=address) {
+            if(!nickname.empty()) settings.lanNickname=nickname;
+            settings.lanAddress=address;
+            if(!smoke && !hoi5::saveSettings(settingsPaths,settings)) lan.showStatus("Не удалось сохранить сетевые настройки");
+        }
+        return nickname;
+    };
+    const auto lobbyMapSize = [&] { return lan.isClient() || lanSavedWorld ? lan.lobby.size : sizes[sizeChoice]; };
+    const auto lanLoadedLobby = [&] { return lanSavedWorld.has_value() || (lan.isClient() && lan.lobby.loaded); };
     const auto lobbyBounds = [&] {
         const auto screen = sf::Vector2f(window.getSize());
         return sf::FloatRect{{std::max(16.f,(screen.x-1120)/2),108},
@@ -15213,18 +15376,49 @@ int main(int argc, char** argv) try {
         const float mapHeight = lobbyMap().size.y;
         const float height = std::clamp((b.size.y-mapHeight-45)/countries,15.f,29.f);
         constexpr std::array edge{0.f,.30f,.55f,.73f,1.f};
-        return sf::FloatRect{{left+w*edge[column],b.position.y+mapHeight+14+height*(index+1)},
+        return sf::FloatRect{{left+w*edge[column],b.position.y+mapHeight+14+height*(index-lobbyScroll+1)},
             {w*(edge[column+1]-edge[column]),height}};
+    };
+    const auto lobbyVisibleRows = [&] {
+        return std::min(countries, std::max(1,int((lobbyBounds().size.y-lobbyMap().size.y-33)/lobbyRow(0,0).size.y)));
     };
     const auto spawnPoint = [&](int slot) {
         const auto b = lobbyMap();
-        const int size = sizes[sizeChoice], tile = spawnTiles.at(slot), row = tile/size;
+        const int size = lobbyMapSize(), tile = spawnTiles.at(slot), row = tile/size;
         return b.position+b.size*0.04f +
             sf::Vector2f{(tile%size+(row%2)*.5f)/(size-.5f),lobbyPreviewY(float(row),float(size-1))}*(b.size.x*.92f);
     };
     const auto lobbyTeamField = [&] { const auto b = lobbyBounds(); return sf::FloatRect{{b.position.x,b.position.y+291},{205,34}}; };
     const auto lobbyButton = [&](bool start) { const auto b = lobbyBounds(); return sf::FloatRect{
         {std::max(8.f,b.position.x-12.f),b.position.y+(start ? 349.f : 389.f)},{205,32}}; };
+    const auto lobbyLanButton = [&](int row) { const auto b = lobbyBounds(); return sf::FloatRect{
+        {std::max(8.f,b.position.x-12.f),b.position.y+429.f+40.f*row},{205,32}}; };
+    const auto lanBrowserBox = [&](int row) {
+        const auto screen = sf::Vector2f(window.getSize());
+        if (row == -2) return sf::FloatRect{{screen.x-254,46},{222,38}};
+        if (row == -1) return sf::FloatRect{{screen.x/2-210,160},{420,38}};
+        if (row == -3) return sf::FloatRect{{screen.x/2-210,105},{420,42}};
+        if (row == -4) return sf::FloatRect{{screen.x/2-210,211},{420,42}};
+        if (row == -5) return sf::FloatRect{{screen.x/2-210,screen.y-67},{420,42}};
+        return sf::FloatRect{{screen.x/2-275,326.f+44.f*row},{550,38}};
+    };
+    const auto lanBrowserRows = [&] { return std::max(1,int((float(window.getSize().y)-430)/44)); };
+    const auto lanFieldText = [&](int field) {
+        const auto& input=field==0?lanNick:lanAddress;
+        const auto rect=lanBrowserBox(field==0?-2:-1);
+        sf::Text text(cardFont,input.value,17);
+        text.setPosition(rect.position+sf::Vector2f{12,8});
+        if(const auto width=text.getLocalBounds().size.x; width>rect.size.x-24)
+            text.setScale({(rect.size.x-24)/width,1});
+        return text;
+    };
+    const auto lanCaretAt = [&](int field,int x) {
+        const auto text=lanFieldText(field);
+        const auto size=text.getString().getSize();
+        for(std::size_t i=0;i<size;++i)
+            if(x<(text.findCharacterPos(i).x+text.findCharacterPos(i+1).x)*.5f) return i;
+        return size;
+    };
     const auto commitLobbyText = [&] {
         if (lobbyEdit < 0) return;
         if(lobbyEdit==3){
@@ -15254,11 +15448,147 @@ int main(int argc, char** argv) try {
     sf::Vector2f dragTarget;
     std::string errorMessage;
     std::future<World> generator;
-    const auto savesDirectory = saveFlowSmoke ? directory/"save-flow"/std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) : saveMenuSmoke ? directory/"save-test" : settingsPaths.preferred.parent_path()/"saves";
+    const auto savesDirectory = saveFlowSmoke || lanClientSmoke ? directory/(lanClientSmoke?"lan-autosave-test":"save-flow")/
+        std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) :
+        saveMenuSmoke ? directory/"save-test" : settingsPaths.preferred.parent_path()/"saves";
     hoi5::save::Browser saveBrowser;
     std::shared_ptr<hoi5::SimulationClock> loadedClock;
     const auto openSaves = [&](hoi5::save::Browser::Mode mode) {
+        if (mode == hoi5::save::Browser::Mode::save && lan.isClient()) {
+            if (!lastAppliedSnapshot) return;
+            try {
+                lanSaveCopy.emplace(hoi5::lan::decodeWorld(*lastAppliedSnapshot,lanSaveClock,lanTerrain));
+                lanSaveCopy->controlledCountry=player;
+                lanSaveCopy->useLanNicknames(lan.lobby.players);
+                lanSaveCopy->refreshControlledSummary();
+            } catch (const std::exception& error) {
+                lan.status = "Не удалось подготовить сохранение";
+                std::cerr << "LAN save state rejected: " << error.what() << '\n';
+                return;
+            }
+        }
         errorMessage.clear();saveBrowser.open(mode,savesDirectory);menuPage=MenuPage::saves;
+    };
+    const auto currentLanLobby = [&] {
+        hoi5::lan::Lobby state;
+        state.seed = lobbySeed;
+        state.size = sizes[sizeChoice];
+        state.count = countries;
+        state.difficulty = difficulty;
+        state.capitals.fill(-1);
+        for (int i = 0; i < hoi5::lan::maxCountries; ++i) {
+            state.names[i] = lobbyNames[i];
+            state.levels[i] = lobbyLevels[i];
+            state.teams[i] = lobbyTeams[i];
+            state.slots[i] = lobbySlots[i];
+        }
+        if (lanSavedWorld) {
+            state.loaded = true;
+            state.saveName=hoi5::save::filenameText(stagedLanSavePath);
+            state.size = lanSavedWorld->size;
+            state.count = int(lanSavedWorld->profiles.size());
+            for (int i = 0; i < state.count; ++i) {
+                state.slots[i] = i;
+                state.capitals[i] = lanSavedWorld->capitals[i];
+            }
+        }
+        return state;
+    };
+    const auto closeLan = [&] {
+        lan.close();
+        confirmation=Confirmation::none;
+        ++lanEpoch;
+        lastAppliedSnapshot.reset();
+        lanSaveCopy.reset();
+        lanSavedWorld.reset();
+        lanSavedClock.reset();
+        stagedLanSavePath.clear();
+        lanPreview.reset();
+        lanLoadPending = lanStarting = false;
+        lanSeedTerrain = true;
+        lanAssignment = -1;
+        lobbyScroll = 0;
+        lanTerrain = {};
+        if (soloLobby) {
+            const auto state=std::exchange(soloLobby,std::nullopt);
+            sizeChoice=int(std::ranges::find(sizes,state->size)-sizes.begin());
+            countries=state->count;
+            difficulty=state->difficulty;
+            lobbySeed=state->seed;
+            lobbySeedText=soloSeedText;
+            identities=hoi5::countryIdentities(lobbySeed);
+            lobbyLand=previewTerrain(sizes[sizeChoice]);
+            spawnTiles=lobbySpawnTiles(sizes[sizeChoice],lobbySeed);
+            lobbyNames=state->names;
+            lobbyLevels=state->levels;
+            lobbyTeams=state->teams;
+            lobbySlots=state->slots;
+            lobbySelected=lobbyEdit=dropdown=-1;
+        }
+    };
+    const auto syncLanLobby = [&] {
+        const auto& state = lan.lobby;
+        const auto size = std::ranges::find(sizes,state.size);
+        const auto preview=std::tuple{state.size,state.seed,state.loaded};
+        const bool redraw=lanPreview!=preview;
+        if (size != sizes.end()) sizeChoice = int(size-sizes.begin());
+        countries = state.count;
+        lobbySeed = state.seed;
+        lobbySeedText = std::to_string(state.seed);
+        difficulty = state.difficulty;
+        for (int i = 0; i < hoi5::lan::maxCountries; ++i) {
+            lobbyNames[i] = state.names[i];
+            lobbyLevels[i] = state.levels[i];
+            lobbyTeams[i] = state.teams[i];
+            lobbySlots[i] = state.slots[i];
+        }
+        if (redraw) {
+            lanPreview=preview;
+            identities = hoi5::countryIdentities(lobbySeed,false);
+            lobbyLand = previewTerrain(state.size);
+            if (state.loaded) spawnTiles.assign(state.capitals.begin(),state.capitals.begin()+countries);
+            else spawnTiles = lobbySpawnTiles(state.size,state.seed);
+        } else if(state.loaded && int(spawnTiles.size())!=countries) {
+            spawnTiles.assign(state.capitals.begin(),state.capitals.begin()+countries);
+        }
+        lobbyScroll = std::clamp(lobbyScroll,0,std::max(0,countries-lobbyVisibleRows()));
+    };
+    const auto openLanBrowser = [&] {
+        if(lan.resume && lan.connected() && !lan.lobby.started && lastLanResume==lan.resume) {
+            lastLanResume.reset();
+            if(!smoke) hoi5::writeSettingsFile(resumePath,[](std::ostream&){});
+        }
+        closeLan();
+        soloLobby=currentLanLobby();
+        soloSeedText=lobbySeedText;
+        lan.search();
+        lanListScroll = 0;
+        lanField = -1;
+        lanSelectingText=false;
+        setup = false;
+        menuPage = MenuPage::lan;
+        errorMessage.clear();
+    };
+    const auto lanRows = [&] {
+        auto rows=lan.advertisements;
+        if(lastLanResume && std::ranges::find(rows,lastLanResume->id,&hoi5::lan::Advertisement::id)==rows.end())
+            rows.insert(rows.begin(),{lastLanResume->address,lastLanResume->host,0,0,{},lastLanResume->id,lastLanResume->started});
+        return rows;
+    };
+    const auto assignLobbyPlayer = [&](int from,int to) {
+        if(!lan.assign(from,to)) return false;
+        if(!lanSavedWorld && from!=to) {
+            // Team names use the third column and remain indexed by team.
+            for(int col=0;col<2;++col) {
+                for(int index:{from,to}) if(lobbyNames[index][col].empty())
+                    lobbyNames[index][col]=col==0?std::get<0>(identities)[index]:std::get<1>(identities)[index];
+                std::swap(lobbyNames[from][col],lobbyNames[to][col]);
+            }
+        }
+        return true;
+    };
+    const auto confirmationButton = [&](bool yes) {
+        return sf::IntRect{{int(window.getSize().x/2)+(yes?32:-212),int(window.getSize().y/2)+27},{180,42}};
     };
     if(saveMenuSmoke) {
         openSaves(hoi5::save::Browser::Mode::load);
@@ -15293,6 +15623,12 @@ int main(int argc, char** argv) try {
             if (canSelectDefense(unit) && area.contains(defensePixel(unit)) &&
                 (!shift || !selectedDefense.erase(unit.id))) selectedDefense.insert(unit.id);
         }
+        for(const auto& battery:world.strategic.batteries) {
+            const int selection=-battery.id-1;
+            const auto point=sf::Vector2f(window.mapCoordsToPixel(center(battery.tile%world.size,battery.tile/world.size)+sf::Vector2f{0,42},camera));
+            if(battery.owner==player && battery.health>0 && area.contains(point) &&
+                (!shift || !selectedDefense.erase(selection)))selectedDefense.insert(selection);
+        }
         if (!selectedDefense.empty()) {
             selectedDivisions.clear();
             selected = -1;
@@ -15300,6 +15636,10 @@ int main(int argc, char** argv) try {
         }
     };
     const auto orderSelectedDefense = [&](int tile) {
+        if(lan.isClient()) {
+            aviationMessage=sendLan({LanOrder::moveDefense,tile,0,{selectedDefense.begin(),selectedDefense.end()}})?"Приказ отправлен":lan.status;
+            return;
+        }
         int accepted = 0, total = 0;
         std::string firstError;
         for (auto& unit : world.air.defense) {
@@ -15310,7 +15650,12 @@ int main(int argc, char** argv) try {
             accepted += success;
             if (!success && firstError.empty()) firstError = std::move(message);
         }
-        aviationMessage = "ПВО: приказ принят "+std::to_string(accepted)+"/"+std::to_string(total);
+        for(auto& battery:world.strategic.batteries) {
+            if(battery.owner!=player || battery.health<=0 || !selectedDefense.contains(-battery.id-1))continue;
+            ++total;bool success=false;auto message=world.orderMissileBatteryMove(battery,tile,&success);
+            accepted+=success;if(!success && firstError.empty())firstError=std::move(message);
+        }
+        aviationMessage = "Установки: приказ принят "+std::to_string(accepted)+"/"+std::to_string(total);
         if (!firstError.empty()) aviationMessage += " · "+firstError;
     };
     const auto clampCameraPosition = [&](sf::Vector2f position) {
@@ -15325,23 +15670,42 @@ int main(int argc, char** argv) try {
         dropdown = -1;
         const int size = sizes[sizeChoice];
         commitLobbyText();
+        if (lan.isHost() && lanSavedWorld) {
+            lanStarting = true;
+            lanSeedTerrain = false;
+            loadedClock = std::make_shared<hoi5::SimulationClock>(*lanSavedClock);
+            pendingSavePath=std::exchange(stagedLanSavePath,{});
+            generator = std::async(std::launch::deferred,[saved=std::move(*lanSavedWorld)]() mutable {return std::move(saved);});
+            lanSavedWorld.reset();
+            lanSavedClock.reset();
+            return;
+        }
         if (std::ranges::any_of(std::span(lobbySlots).first(countries),[&](int slot) {
             return slot >= int(spawnTiles.size());
         })) {
             errorMessage = "Для выбранного количества стран не хватает стартовых гексов";
             return;
         }
-        const bool randomSeed=lobbySeedText.empty();
+        if (lan.isHost()) {
+            lan.setLobby(currentLanLobby());
+            lanStarting = true;
+            lanSeedTerrain = true;
+        }
+        const bool randomSeed=!lan.isHost() && lobbySeedText.empty();
         const unsigned fixedSeed=lobbySeed;
+        const bool multiplayer=lan.isHost();
         generator = std::async(std::launch::async,[=] {
             const unsigned seed=randomSeed?std::random_device{}():fixedSeed;
             const auto generationSpawns=randomSeed?lobbySpawnTiles(size,seed):spawnTiles;
             std::vector<int> starts;
             for (int i = 0; i < countries; ++i) starts.push_back(generationSpawns.at(lobbySlots[i]));
             auto generated = generateWorld(size,countries,seed,difficulty,starts);
-            generated.lobbyDifficulty = lobbyLevels;
-            generated.lobbyTeams = lobbyTeams;
-            generated.lobbyNames = std::make_shared<const decltype(lobbyNames)>(lobbyNames);
+            if(multiplayer) std::tie(generated.countryNames,generated.rulers)=hoi5::countryIdentities(seed,false);
+            std::ranges::copy_n(lobbyLevels.begin(),maxLobbyCountries,generated.lobbyDifficulty.begin());
+            std::ranges::copy_n(lobbyTeams.begin(),maxLobbyCountries,generated.lobbyTeams.begin());
+            std::array<std::array<std::string,3>,maxLobbyCountries> names{};
+            std::ranges::copy_n(lobbyNames.begin(),maxLobbyCountries,names.begin());
+            generated.lobbyNames = std::make_shared<const decltype(names)>(std::move(names));
             for (int a = 0; a < countries; ++a) {
                 if (!lobbyNames[a][0].empty()) generated.countryNames[a] = (*generated.lobbyNames)[a][0];
                 if (!lobbyNames[a][1].empty()) generated.rulers[a] = (*generated.lobbyNames)[a][1];
@@ -15356,7 +15720,7 @@ int main(int argc, char** argv) try {
     sf::Clock clock;
     sf::Clock startupClock, musicReview;
     std::optional<hoi5::DynamicMusic> music;
-    if (!smoke && !inspectBattle && !inspectNews && !seedSmoke) {
+    if (!smoke && !inspectBattle && !inspectNews && !seedSmoke && std::filesystem::is_directory(source/"music")) {
         music.emplace(source / "music");
         music->setVolume(musicVolume);
     }
@@ -15366,6 +15730,7 @@ int main(int argc, char** argv) try {
         pendingFullscreen = fullscreen;
         resolutionOpen = false;
         graphicsSettings = false;
+        pendingAutosave=settings.autosaveInterval;
     };
     const auto updateSlider = [&](int mouseX) {
         const float left = window.getSize().x/2.f-230;
@@ -15376,6 +15741,7 @@ int main(int argc, char** argv) try {
             if (music) music->setVolume(volume);
         }
         else if(activeSlider==2)settings.sunAngle=volume/100.f*float(2*std::numbers::pi);
+        else if(activeSlider==3)settings.detailZoom=std::round(volume/100.f*51.f)*.05f;
     };
     auto musicCategory = hoi5::economyMusic;
     hoi5::DebugProfiler debug;
@@ -15496,6 +15862,8 @@ int main(int argc, char** argv) try {
     const bool visualPanScenario=visualScenario=="pan"||visualScenario=="pan1920"||visualCacheZoom;
     const bool visualZoomScenario=visualScenario=="zoom085"||visualScenario=="zoom250";
     double visualStableSince=-1;
+    int hotkeySmokeStage=0;
+    int hotkeySmokeWing=-1;
     int visualCameraStage=0;double visualCameraStarted=0;
     sf::Vector2f visualCameraOrigin;
     float visualCameraZoom=1;
@@ -15523,7 +15891,19 @@ int main(int argc, char** argv) try {
             world.tiles[23*world.size+24].buildings[hoi5::port].area=.5;
             target=center(22,24);camera.setCenter(target);zoom=.9f;camera.setSize(sf::Vector2f(window.getSize())/zoom);
         }
+        if(visualScenario=="missile"||visualScenario=="launcher"||visualScenario=="missile-impact"){
+            const int origin=world.capitals[0],tile=origin+3;
+            world.strategic.batteries.push_back({1,player,origin});
+            hoi5::StrategicStrike strike;strike.id=17;strike.order.owner=player;strike.order.targets={tile};strike.phase=hoi5::StrikePhase::missiles;
+            hoi5::AirSalvo salvo{player,origin,tile,tile,1,&hoi5::munitions[5],3.,.5,1.,true};salvo.visualSeed=3;
+            strike.projectiles.push_back(salvo);world.strategic.strikes.push_back(strike);
+            target=center(visualScenario=="launcher"?origin%world.size:tile%world.size,tile/world.size);camera.setCenter(target);zoom=2.f;camera.setSize(sf::Vector2f(window.getSize())/zoom);
+            if(visualScenario=="missile-impact"){
+                world.strategicImpact(world.strategic.strikes.back(),salvo);world.strategic.strikes.back().phase=hoi5::StrikePhase::finished;world.airVisualSeconds=.65;
+            }
+        }
         if(visualScenario=="settings"){pauseMenu=true;menuPage=MenuPage::settings;graphicsSettings=true;}
+        if(visualScenario=="controls"||visualScenario=="settings-main"){pauseMenu=true;menuPage=MenuPage::settings;if(visualScenario=="controls")controlScreen.begin(controls);}
         if(visualScenario=="nuclear"||visualScenario=="large"||visualScenario=="small"){
             const int tile=world.capitals[1];target=center(tile%world.size,tile/world.size);camera.setCenter(target);
             if(visualScenario=="nuclear"){
@@ -15533,7 +15913,8 @@ int main(int argc, char** argv) try {
             }else world.addAirVisual(player,tile,tile,0,true,false,visualScenario=="large"?3:1);
             world.airVisualSeconds=argc>4?std::clamp(std::atof(argv[4]),0.,60.):1.6;
         }
-        if(visualScenario=="air"||visualScenario=="helicopter"){
+        if(visualScenario=="air"||visualScenario=="helicopter"||visualScenario=="air-layer"){
+            if(visualScenario=="air-layer"){mapLayer=MapLayer::political;zoom=.10f;window.setSize({1920,1080});camera.setSize(sf::Vector2f(window.getSize())/zoom);}
             const int origin=world.capitals[0],destination=origin%world.size+3<world.size?origin+3:origin-3;
             int visualType=0;if(visualScenario=="helicopter")for(int i=0;i<int(std::size(hoi5::aircraftTypes));++i)if(hoi5::aircraftTypes[i].helicopter){visualType=i;break;}
             world.addAirVisual(player,origin,destination,visualType);const auto& flight=world.airVisuals.back();
@@ -15546,7 +15927,7 @@ int main(int argc, char** argv) try {
     const double renderBenchmarkDuration=renderBenchmark && argc>4?std::clamp(std::atof(argv[4]),10.,300.):60.;
     if(renderBenchmark) {
         renderBenchmarkFrames.open(std::filesystem::path(argv[3])/"frames.csv");
-        renderBenchmarkFrames<<"seconds,frame_ms,simulation_hour,speed,paused,countries,divisions,draw_ms,server_ms\n";
+        renderBenchmarkFrames<<"seconds,frame_ms,simulation_hour,speed,paused,countries,divisions,draw_ms,server_ms,zoom,width,height\n";
         int focus=world.capitals[world.controlledCountry];
         std::map<int,int> concentrations;
         for(const auto& unit:world.divisions)if(unit.combat.strength>0)++concentrations[unit.r*world.size+unit.q];
@@ -15557,38 +15938,297 @@ int main(int argc, char** argv) try {
         camera.setSize(sf::Vector2f(window.getSize())/zoom);
         if(zoom<=.1f){target=center(world.size/2,world.size/2);camera.setCenter(target);}
     }
+    std::optional<hoi5::lan::Session> smokeHost;
+    std::optional<World> smokeHostWorld;
+    hoi5::SimulationClock smokeHostClock;
+    const auto lanSmokeDeadline=hoi5::lan::Clock::now()+std::chrono::seconds(30);
+    if(lanClientSmoke) {
+        settings.autosaveInterval=1;
+        const int mapSize=argc>3?std::clamp(std::atoi(argv[3]),50,150):100;
+        const auto starts=lobbySpawnTiles(mapSize,146591);
+        smokeHostWorld=generateWorld(mapSize,int(starts.size()),146591,1,starts);
+        smokeHostWorld->startBots(146591);
+        hoi5::lan::Lobby lobby;
+        lobby.size=mapSize;lobby.seed=146591;lobby.count=int(starts.size());
+        std::iota(lobby.slots.begin(),lobby.slots.end(),0);
+        smokeHost.emplace(std::string(gameVersion),sf::Socket::AnyPort);
+        if(!smokeHost->host("Хост",std::move(lobby),sf::Socket::AnyPort,sf::IpAddress::LocalHost)) return 1;
+        lan.join(*smokeHost->address(),"Клиент");
+    }
+    int lanSmokeFrames=0;
+    const Tile* lanSmokeTiles=nullptr;
     while (window.isOpen()) {
         const auto updateStart = DebugClock::now();
+        if(renderBenchmark && window.getSize()!=resolutions[settings.resolution])window.setSize(resolutions[settings.resolution]);
         const float frameSeconds = clock.restart().asSeconds();
         debug.frame(frameSeconds);
         const float dt = std::min(.05f,frameSeconds);
+        if(smokeHost) {
+            if(hoi5::lan::Clock::now()>lanSmokeDeadline)
+                throw std::runtime_error("LAN client load timed out: "+lan.status);
+            smokeHost->pump();
+            if(lan.connected() && lan.country()==1 && !smokeHost->lobby.started) {
+                auto started=smokeHost->lobby;started.started=true;
+                smokeHost->setLobby(started);
+                hoi5::lan::assignControllers(*smokeHostWorld,started,0);
+                smokeHost->publish(hoi5::lan::encodeWorld(*smokeHostWorld,smokeHostClock,true));
+            } else if(playing && (++lanSmokeFrames==6 ||
+                (smokeHostClock.elapsedHours==24 && simulation.elapsedHours==24 && !autosave.valid() &&
+                 std::filesystem::exists(hoi5::save::autosavePath(defaultCampaignPath))))) {
+                for(int i=0;i<4;++i) smokeHostWorld->advance(6);
+                smokeHostClock.resumeAtHour(smokeHostClock.elapsedHours+24);
+                smokeHost->publish(hoi5::lan::encodeWorld(*smokeHostWorld,smokeHostClock,true));
+            }
+        }
+        lan.pump();
+        if(lan.resume && lastLanResume!=lan.resume) {
+            if(smoke || hoi5::lan::writeResume(resumePath,*lan.resume)) lastLanResume=lan.resume;
+        }
+        if (lan.isClient() && lan.connected() && !playing && !generator.valid()) {
+            setup = true;
+            menuPage = MenuPage::main;
+            syncLanLobby();
+        }
+        if (lanDecoder.valid() && lanDecoder.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            try {
+                auto decoded = lanDecoder.get();
+                if (!lan.isClient() || decodingEpoch!=lanEpoch) continue;
+                auto& [replica,remoteClock,terrain,snapshot] = decoded;
+                lanTerrain = std::move(terrain);
+                if (lan.country() < 0 || lan.country() >= int(replica.profiles.size()))
+                    throw std::runtime_error("Invalid LAN country");
+                replica.controlledCountry = lan.country();
+                replica.useLanNicknames(lan.lobby.players);
+                for(int country=0;country<hoi5::lan::maxCountries;++country)
+                    replica.networkHumans[country]=!lan.lobby.players[country].empty();
+                replica.refreshControlledSummary();
+                replica.updateStatus();
+                lastAppliedSnapshot = std::move(snapshot);
+                if (!playing && !generator.valid()) {
+                    loadedClock = std::move(remoteClock);
+                    generator = std::async(std::launch::deferred,[state=std::move(replica)]() mutable {return std::move(state);});
+                } else if (playing) {
+                    replica.bordersChanged = world.bordersChanged ||
+                        !std::ranges::equal(world.tiles,replica.tiles,{},&Tile::owner,&Tile::owner);
+                    for (int i=0;i<int(std::min(world.divisions.size(),replica.divisions.size()));++i) {
+                        const auto& before = world.divisions[i];
+                        auto& after = replica.divisions[i];
+                        if (before.q == after.q && before.r == after.r && before.route == after.route)
+                            after.visualProgress = before.visualProgress;
+                    }
+                    resourceForecast.reset();
+                    tradeForecast.reset();
+                    resourceWarnings.clear();
+                    resourceProblems={};
+                    hexSpecializationRows.clear();
+                    groundResources.clear();
+                    // SurfaceMap tracks the map through this allocation. Retain
+                    // it when applying another revision of the same campaign.
+                    if(replica.campaignSeed==world.campaignSeed && replica.tiles.size()==world.tiles.size()) {
+                        std::ranges::move(replica.tiles,world.tiles.begin());
+                        replica.tiles=std::move(world.tiles);
+                    }
+                    world = std::move(replica);
+                    simulation = *remoteClock;
+                    groundResourcesDirty=resourceMapDirty=true;
+                    constructionMapDirty = true;
+                }
+            } catch (const std::exception& error) {
+                if (lan.isClient() && decodingEpoch==lanEpoch) {
+                    lan.showStatus("Восстанавливается состояние игры");
+                    std::cerr << "LAN state rejected: " << error.what() << '\n';
+                    lan.requestRepair();
+                }
+            }
+        }
+        if (lan.isClient() && !lanDecoder.valid()) if (auto snapshot = lan.takeSnapshot()) {
+            decodingEpoch = lanEpoch;
+            lanDecoder = std::async(std::launch::async,[snapshot=std::move(snapshot),terrain=std::move(lanTerrain)]() mutable {
+                auto remoteClock = std::make_shared<hoi5::SimulationClock>();
+                auto replica = hoi5::lan::decodeWorld(*snapshot,*remoteClock,terrain);
+                return LanReplica{std::move(replica),std::move(remoteClock),std::move(terrain),std::move(snapshot)};
+            });
+        }
+        if (playing && lan.isHost()) {
+            const auto deadline=hoi5::lan::Clock::now()+std::chrono::milliseconds(4);
+            while (!lan.commands.empty()) {
+                hoi5::lan::applyCommand(world,lan.commands.front());
+                lan.commands.pop_front();
+                if(hoi5::lan::Clock::now()>=deadline) break;
+            }
+        }
         const auto nextEvent = [&] {
             if(!seedSmokeEvents.empty()){auto event=seedSmokeEvents.front();seedSmokeEvents.pop_front();return std::optional<sf::Event>{event};}
             if (countrySmokeClick) return std::exchange(countrySmokeClick,std::nullopt);
             return window.pollEvent();
         };
         while (const auto event = nextEvent()) {
+            if(controlScreen.open && !event->is<sf::Event::Closed>() && !event->is<sf::Event::Resized>()) {
+                if(controlScreen.event(*event,window.getSize())==1) {
+                    auto pending=settings;pending.controlBindings=controlScreen.draft.encode();
+                    if(hoi5::saveSettings(settingsPaths,pending)) {
+                        settings=std::move(pending);controls=controlScreen.draft;controlScreen.open=false;
+                    }else controlScreen.message="Не удалось сохранить. Изменения ещё не применены.";
+                }
+                continue;
+            }
+
+            if(renderBenchmark && !event->is<sf::Event::Closed>())continue;
+            if(const auto* key=event->getIf<sf::Event::KeyPressed>();key && vehicleUi.open && vehicleUi.nameFocus && !pauseMenu && !countryModalOpen()) {
+                vehicleUi.event(*event);continue;
+            }
             if(strategicJournal.open) {
-                strategicJournal.event(*event);
+                if(const auto* k=event->getIf<sf::Event::KeyPressed>();k && controls.hit("journal",*k))strategicJournal.open=false;
+                else strategicJournal.event(*event,sf::Keyboard::Key::Unknown);
                 if(!event->is<sf::Event::Closed>() && !event->is<sf::Event::Resized>())continue;
-            }else if(const auto* key=event->getIf<sf::Event::KeyPressed>();key && key->code==sf::Keyboard::Key::F5 && playing && !pauseMenu && hoi5::DeveloperMenu::singlePlayerSession && !countryModalOpen() && !playerOffer() && !protestPolicy()) {
+            }else if(const auto* key=event->getIf<sf::Event::KeyPressed>();key && controls.hit("journal",*key) && playing && !pauseMenu && !armyNameFocus && !equipmentField && hoi5::DeveloperMenu::singlePlayerSession && !countryModalOpen() && !playerOffer() && !protestPolicy()) {
                 strategicJournal.invalidate();strategicJournal.open=true;continue;
             }
             // Global modal windows own input before any underlying production widget.
             if (pauseMenu || developerMenu.open || countryModalOpen() || playerOffer() || protestPolicy() || event->is<sf::Event::FocusLost>())
                 productionUi.cancelPointerCapture();
-            if (event->is<sf::Event::Closed>()) window.close();
+            if (event->is<sf::Event::Closed>()) {
+                if(menuPage==MenuPage::lan) commitLanFields();
+                window.close();
+            }
             if (event->is<sf::Event::FocusLost>()) { dragging = draggingExport = false; activeSlider = -1; }
             if (const auto* resize = event->getIf<sf::Event::Resized>())
                 camera.setSize(sf::Vector2f(resize->size) / zoom);
+            if(confirmation!=Confirmation::none) {
+                if(const auto* key=event->getIf<sf::Event::KeyPressed>();key && key->code==sf::Keyboard::Key::Escape)
+                    confirmation=Confirmation::none;
+                if(const auto* click=event->getIf<sf::Event::MouseButtonPressed>();click && click->button==sf::Mouse::Button::Left) {
+                    if(confirmationButton(false).contains(click->position)) confirmation=Confirmation::none;
+                    else if(confirmationButton(true).contains(click->position)) {
+                        switch(std::exchange(confirmation,Confirmation::none)) {
+                        case Confirmation::exitGame:
+                            if(lan.isHost() || lan.isClient()) {closeLan();resumable=false;}
+                            playing=pauseMenu=setup=false;dragging=false;menuPage=MenuPage::main;
+                            break;
+                        case Confirmation::dissolveLobby: openLanBrowser();break;
+                        case Confirmation::startLobby: startGame();break;
+                        case Confirmation::none: break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (!playing && menuPage == MenuPage::lan) {
+                if (const auto* key=event->getIf<sf::Event::KeyPressed>(); key && key->code == sf::Keyboard::Key::Escape) {
+                    commitLanFields();closeLan();menuPage=MenuPage::main;continue;
+                }
+                const auto join = [&](std::optional<hoi5::lan::Address> endpoint,const hoi5::lan::Advertisement* row=nullptr) {
+                    if(lan.busy()) return;
+                    if(!endpoint) {lan.showStatus("Введите IPv4 и порт, например 192.168.1.10:46382");return;}
+                    if(!row) {
+                        const auto found=std::ranges::find(lan.advertisements,*endpoint,&hoi5::lan::Advertisement::address);
+                        if(found!=lan.advertisements.end()) row=&*found;
+                    }
+                    const auto* ticket=lastLanResume &&
+                        (row ? row->id==lastLanResume->id : *endpoint==lastLanResume->address) ? &*lastLanResume : nullptr;
+                    if(row && row->started && !ticket) {lan.showStatus("В этой партии уже идёт игра");return;}
+                    lanAddress.set(sf::String(endpoint->text()));
+                    const auto nickname=commitLanFields();
+                    if(nickname.empty() && !ticket) {lan.showStatus("Введите никнейм");return;}
+                    lan.join(*endpoint,nickname,ticket);
+                    lanField=-1;
+                };
+                if (const auto* key=event->getIf<sf::Event::KeyPressed>(); key && lanField>=0) {
+                    auto& field=lanField==0?lanNick:lanAddress;
+                    if(key->code==sf::Keyboard::Key::Enter) {
+                        if(lanField==1) join(hoi5::lan::parseAddress(toUtf8(lanAddress.value)));
+                        else {commitLanFields();lanField=-1;}
+                    } else if(field.key(*key)) commitLanFields();
+                    continue;
+                }
+                if (const auto* typed=event->getIf<sf::Event::TextEntered>(); typed && lanField >= 0) {
+                    (lanField==0?lanNick:lanAddress).insert(sf::String(typed->unicode));
+                }
+                if(const auto* move=event->getIf<sf::Event::MouseMoved>();move && lanSelectingText && lanField>=0)
+                    (lanField==0?lanNick:lanAddress).move(lanCaretAt(lanField,move->position.x),true);
+                if(event->is<sf::Event::MouseButtonReleased>() || event->is<sf::Event::FocusLost>()) lanSelectingText=false;
+                const auto rows=lanRows();
+                if (const auto* wheel=event->getIf<sf::Event::MouseWheelScrolled>())
+                    lanListScroll = std::clamp(lanListScroll-int(wheel->delta),0,std::max(0,int(rows.size())-lanBrowserRows()));
+                if (const auto* click=event->getIf<sf::Event::MouseButtonPressed>(); click && click->button == sf::Mouse::Button::Left) {
+                    const sf::Vector2f point(click->position);
+                    const int field=lanBrowserBox(-2).contains(point) ? 0 : lanBrowserBox(-1).contains(point) ? 1 : -1;
+                    if(lanField!=field) commitLanFields();
+                    lanField=field;
+                    lanSelectingText=field>=0;
+                    if(field>=0) {
+                        (field==0?lanNick:lanAddress).move(lanCaretAt(field,click->position.x),false);
+                        continue;
+                    }
+                    if (lanBrowserBox(-5).contains(point)) {closeLan();menuPage=MenuPage::main;}
+                    else if (!lan.busy() && lanBrowserBox(-3).contains(point)) {
+                        const auto nickname=commitLanFields();
+                        if (nickname.empty()) lan.showStatus("Введите никнейм");
+                        else {
+                            countries = lobbyCapacity(sizes[sizeChoice]);
+                            lobbySelected = 0;dropdown=lobbyEdit=-1;
+                            resetLobbySlots(std::span(lobbySlots).first(countries));
+                            lobbySeedText = std::to_string(lobbySeed);
+                            if (lan.host(nickname,currentLanLobby())) {
+                                identities=hoi5::countryIdentities(lobbySeed,false);
+                                setup=true;menuPage=MenuPage::main;
+                            }
+                            else lan.search();
+                        }
+                    } else if (!lan.busy() && lanBrowserBox(-4).contains(point)) {
+                        join(hoi5::lan::parseAddress(toUtf8(lanAddress.value)));
+                    } else if (!lan.busy()) {
+                        for (int row=0; row<lanBrowserRows() && row+lanListScroll<int(rows.size()); ++row)
+                            if (lanBrowserBox(row).contains(point)) {
+                                const auto& selected=rows[row+lanListScroll];
+                                join(selected.address,&selected);break;
+                            }
+                    }
+                }
+                continue;
+            }
+            if (!playing && setup && lan.isClient()) {
+                if (const auto* key=event->getIf<sf::Event::KeyPressed>(); key && key->code == sf::Keyboard::Key::Escape)
+                    openLanBrowser();
+                if (const auto* click=event->getIf<sf::Event::MouseButtonPressed>(); click && click->button == sf::Mouse::Button::Left) {
+                    const sf::Vector2f point(click->position);
+                    if (lobbyButton(false).contains(point)) openLanBrowser();
+                    else if (lobbyButton(true).contains(point) && lan.canReconnect()) lan.reconnect();
+                }
+                if (const auto* wheel=event->getIf<sf::Event::MouseWheelScrolled>())
+                    lobbyScroll = std::clamp(lobbyScroll-int(wheel->delta),0,std::max(0,countries-lobbyVisibleRows()));
+                continue;
+            }
+            if (!playing && setup && lan.isHost())
+                if (const auto* wheel=event->getIf<sf::Event::MouseWheelScrolled>())
+                    lobbyScroll = std::clamp(lobbyScroll-int(wheel->delta),0,std::max(0,countries-lobbyVisibleRows()));
             // A save browser or pause menu consumes the event exactly once.
             if(menuPage==MenuPage::saves) {
                 if(!generator.valid()) {
-                    const auto action=saveBrowser.event(*event,window.getSize(),world,simulation);
-                    if(action==hoi5::save::Browser::Action::back)menuPage=MenuPage::main;
+                    const auto action=lanSaveCopy ? saveBrowser.event(*event,window.getSize(),*lanSaveCopy,lanSaveClock) :
+                        saveBrowser.event(*event,window.getSize(),world,simulation);
+                    auto written=std::exchange(saveBrowser.lastWritten,{});
+                    const auto renamedFrom=std::exchange(saveBrowser.renamedFrom,{});
+                    auto renamedTo=std::exchange(saveBrowser.renamedTo,{});
+                    if(!renamedFrom.empty() && renamedFrom==currentSavePath) written=std::move(renamedTo);
+                    if(!written.empty()) {
+                        currentSavePath=std::move(written);
+                        if(lan.isHost() && playing) {
+                            auto state=lan.lobby;
+                            state.saveName=hoi5::save::filenameText(currentSavePath);
+                            lan.setLobby(std::move(state));
+                        }
+                    }
+                    if(action==hoi5::save::Browser::Action::back) {
+                        lanSaveCopy.reset();
+                        menuPage=MenuPage::main;
+                        if (!playing && lan.isHost()) setup = true;
+                    }
                     else if(action==hoi5::save::Browser::Action::load) {
                         errorMessage.clear();saveBrowser.message.clear();
                         const auto path=saveBrowser.files.at(saveBrowser.selection).path;
+                        pendingSavePath=path;
+                        lanLoadPending = !playing && lan.isHost();
                         loadedClock=std::make_shared<hoi5::SimulationClock>();const auto savedClock=loadedClock;
                         generator=std::async(std::launch::async,[path,savedClock]{return hoi5::save::readGame(path,*savedClock);});
                     }
@@ -15601,16 +16241,20 @@ int main(int argc, char** argv) try {
                     for(int row=0;row<5;++row)if(sf::IntRect({cx-150,cy-130+55*row},{300,42}).contains(click->position)) {
                         if(row==0)pauseMenu=false;
                         else if(row==1)openSaves(hoi5::save::Browser::Mode::save);
-                        else if(row==2)openSaves(hoi5::save::Browser::Mode::load);
+                        else if(row==2) {
+                            if (lan.isClient()) {
+                                if(lan.canReconnect()) lan.reconnect();
+                            } else if (!lan.isHost()) openSaves(hoi5::save::Browser::Mode::load);
+                        }
                         else if(row==3)openSettings();
-                        else {playing=pauseMenu=setup=false;dragging=false;menuPage=MenuPage::main;}
+                        else confirmation=Confirmation::exitGame;
                         break;
                     }
                     continue;
                 }
             }
             if (const auto* key = event->getIf<sf::Event::KeyPressed>(); key && playing &&
-                hoi5::DeveloperMenu::singlePlayerSession && key->code == sf::Keyboard::Key::F4) {
+                !world.networkGame && !pauseMenu && !armyNameFocus && !equipmentField && !countryModalOpen() && !playerOffer() && controls.hit("developer",*key)) {
                 developerMenu.open = !developerMenu.open;
                 continue;
             }
@@ -15649,7 +16293,8 @@ int main(int argc, char** argv) try {
                     auto& item = topWarnings[hit-warningBounds.begin()];
                     if (item.action == WarningAction::offer) {
                         if (item.offer && item.offer->target == player) {
-                            world.answerForeignOffer(*item.offer,false);
+                            if (lan.isClient()) sendLan({LanOrder::answerOffer,item.offer->actor,int(item.offer->action)});
+                            else world.answerForeignOffer(*item.offer,false);
                             if (showDeferredOffer == item.offer) showDeferredOffer.reset();
                             item.offer.reset(); // Consume this icon before the next frame.
                             incomingExpeditionArmy = 0;
@@ -15663,13 +16308,9 @@ int main(int argc, char** argv) try {
                     click && click->button == sf::Mouse::Button::Left)
                     for (int choice = 0; choice < 4; ++choice)
                         if (protestButton(choice).contains(click->position)) {
-                            world.answerProtest(world.controlledCountry,choice);
+                            if (lan.isClient()) sendLan({LanOrder::answerProtest,0,choice});
+                            else world.answerProtest(world.controlledCountry,choice);
                         }
-                continue;
-            }
-            if (const auto* key = event->getIf<sf::Event::KeyPressed>();
-                key && playing && !pauseMenu && key->code == sf::Keyboard::Key::Space && !armyNameFocus) {
-                simulation.togglePause();
                 continue;
             }
             if (const auto* offer = playerOffer()) {
@@ -15690,7 +16331,8 @@ int main(int argc, char** argv) try {
                     } else if (accept || offerButton(dialog,false).contains(click->position)) {
                         if (accept && expedition && (incomingExpeditionArmy <= 0 ||
                             !world.deployExpedition(*offer,false,incomingExpeditionArmy))) continue;
-                        world.answerForeignOffer(*offer,accept,incomingExpeditionArmy);
+                        if (lan.isClient()) sendLan({LanOrder::answerOffer,offer->actor,int(offer->action),{},accept?"accept":"",double(incomingExpeditionArmy)});
+                        else world.answerForeignOffer(*offer,accept,incomingExpeditionArmy);
                         incomingExpeditionArmy = 0;
                         showDeferredOffer.reset();
                     }
@@ -15786,7 +16428,7 @@ int main(int argc, char** argv) try {
                     armyPickingSite = false;
                     continue;
                 }
-                if (key->code == Key::F3) debug.visible = !debug.visible;
+                if (controls.hit("debug",*key)) debug.visible = !debug.visible;
                 if (countryModalOpen()) {
                     if (key->code == Key::Escape) closeCountryDetail();
                     else if (hasDecisionAmount()) {
@@ -15797,26 +16439,150 @@ int main(int argc, char** argv) try {
                     countryDecisionHits.clear();
                     continue;
                 }
+                if(playing && !pauseMenu && menuPage==MenuPage::main && !playerOffer() && !protestPolicy()) {
+                    const auto hit=[&](const std::string& id){return controls.hit(id,*key);};
+                    const bool air=selectedWing>=0 && aircraftPanel;
+                    if(hit("pause")){if(!lan.isClient())simulation.togglePause();continue;}
+                    if(hit("quicksave")) {
+                        try{hoi5::save::writeGame(savesDirectory/"quicksave.h5save",world,simulation,true);aviationMessage="Быстрое сохранение записано";}
+                        catch(const std::exception& e){aviationMessage=e.what();}continue;
+                    }
+                    if(hit("quickload")){openSaves(hoi5::save::Browser::Mode::load);saveBrowser.refresh(savesDirectory/"quicksave.h5save");saveBrowser.message=saveBrowser.validSelection()?"Подтвердите загрузку быстрого сохранения":"Быстрое сохранение отсутствует";continue;}
+                    if(hit("help")){pauseMenu=true;menuPage=MenuPage::help;continue;}
+                    if(hit("map")){mapLayerMenu=!mapLayerMenu;continue;}
+                    if(hit("map_previous")){auto old=mapLayer;setMapLayer(previousHotkeyLayer);previousHotkeyLayer=old;continue;}
+                    if(hit("warning")||hit("warning_previous")) {
+                        if(!warningBounds.empty()) {
+                            warningHotkey=(warningHotkey+(hit("warning")?1:int(warningBounds.size())-1)+int(warningBounds.size()))%int(warningBounds.size());
+                            countrySmokeClick=sf::Event::MouseButtonPressed{sf::Mouse::Button::Left,warningBounds[warningHotkey].getCenter()};
+                        }continue;
+                    }
+                    bool speedHandled=false;
+                    for(int i=1;i<=5;++i)if(hit("speed"+std::to_string(i))){if(!lan.isClient())simulation.setSpeed(i);speedHandled=true;}
+                    if(speedHandled)continue;
+                    if(hit("slower")||hit("faster")){if(!lan.isClient())simulation.changeSpeed(hit("faster")?1:-1);continue;}
+                    if(hit("capital")){int tile=world.capitals[player];if(tile>=0)target=center(tile%world.size,tile/world.size);continue;}
+                    if(hit("focus")) {
+                        if(air){int tile=world.air.wings[selectedWing].base;target=center(tile%world.size,tile/world.size);}
+                        else if(!selectedDivisions.empty()){const auto& d=world.divisions[*selectedDivisions.begin()];target=center(d.q,d.r);}
+                        continue;
+                    }
+                    bool armyHandled=false;
+                    for(int slot=0;slot<9;++slot) {
+                        bool add=hit("army_add"+std::to_string(slot));
+                        if(!add&&!hit("army"+std::to_string(slot)))continue;
+                        auto& slots=armyHotkeySlots[player];
+                        for(auto& id:slots)if(id && std::ranges::none_of(world.armies,[&](const auto& a){return a.owner==player&&a.id==id;}))id=0;
+                        for(const auto& a:world.armies)if(a.owner==player && std::ranges::find(slots,a.id)==slots.end()) {
+                            auto free=std::ranges::find(slots,0);if(free!=slots.end())*free=a.id;
+                        }
+                        int id=slots[slot];if(!id){armyHandled=true;break;}
+                        const auto members=world.armyMembers(player,id);
+                        if(!add)selectedDivisions.clear();
+                        selectedDivisions.insert(members.begin(),members.end());activeArmy=id;
+                        selectedWings.clear();selectedWing=-1;aircraftPanel=false;
+                        if(lastArmyHotkey==id && armyHotkeyClock.getElapsedTime().asSeconds()<.45f && !members.empty()) {
+                            const auto& d=world.divisions[members.front()];target=center(d.q,d.r);
+                        }
+                        lastArmyHotkey=id;armyHotkeyClock.restart();syncArmySelection();cancelFrontDrawing();armyHandled=true;break;
+                    }
+                    if(armyHandled)continue;
+                    if(air) {
+                        if(hit("air_area")||hit("air_base")) {wingAreaMode=hit("air_area");wingRebaseMode=!wingAreaMode;cancelFrontDrawing();continue;}
+                        if(hit("air_missions")||hit("air_targets")||hit("air_risk")) {
+                            missionMenuWing=hit("air_missions")?selectedWing:-1;
+                            targetingWing=hit("air_targets")?selectedWing:-1;
+                            riskMenuWing=hit("air_risk")?selectedWing:-1;editingWing=-1;continue;
+                        }
+                        if(hit("air_all")){for(int i:wingCards())selectedWings.insert(i);continue;}
+                        if(hit("air_stop")){
+                            for(int m=0;m<5;++m) {
+                                if(lan.isClient())sendLan({LanOrder::setWingMission,m,0,{selectedWings.begin(),selectedWings.end()}});
+                                else for(int i:selectedWings)if(auto* enabled=wingMission(world.air.wings[i],m))*enabled=false;
+                            }
+                            continue;
+                        }
+                        bool missionHandled=false;
+                        for(int m=0;m<5;++m)if(hit("mission"+std::to_string(m))) {
+                            bool all=true,available=false;
+                            for(int i:selectedWings)if(auto* enabled=wingMission(world.air.wings[i],m)){all&=*enabled;available=true;}
+                            if(lan.isClient() && available)sendLan({LanOrder::setWingMission,m,!all,{selectedWings.begin(),selectedWings.end()}});
+                            else for(int i:selectedWings)if(auto* enabled=wingMission(world.air.wings[i],m))*enabled=!all;
+                            if(!available)aviationMessage="Миссия недоступна для выбранных крыльев";
+                            missionHandled=true;
+                        }
+                        if(missionHandled)continue;
+                    }else {
+                        if(hit("create_army")){
+                            if(lan.isClient())sendLan({LanOrder::createArmy,0,0,{selectedDivisions.begin(),selectedDivisions.end()}});
+                            else if(const int id=world.createArmy(player,selectedDivisions)){activeArmy=id;syncArmySelection();}
+                            continue;
+                        }
+                        if(hit("execute")){
+                            if(activeArmy>0){
+                                if(lan.isClient())sendLan({LanOrder::toggleFront,activeArmy});
+                                else world.toggleArmyFront(player,activeArmy);
+                            }
+                            continue;
+                        }
+                        if(hit("stop")) {
+                            for(int i:selectedDivisions)if(world.selectableDivision(player,i)) {
+                                auto& d=world.divisions[i];if(d.retreating)continue;
+                                if(lan.isClient())sendLan({LanOrder::cancelDivisions,d.r*world.size+d.q,0,{i}});
+                                else world.cancelDivisionOrdersOnTile({i},d.r*world.size+d.q);
+                            }
+                            continue;
+                        }
+                        if(hit("front")||hit("front_part")||hit("defend")||hit("offensive")) {
+                            if(activeArmy>0){cancelFrontDrawing();drawingFrontArmy=activeArmy;
+                                frontMode=hit("front")?FrontMode::automatic:hit("front_part")?FrontMode::custom:hit("defend")?FrontMode::defense:FrontMode::offensive;
+                                armyPickingSite=wingRebaseMode=wingAreaMode=false;
+                            }continue;
+                        }
+                    }
+                    const bool panel=hit("trade")||hit("resources")||hit("research")||hit("production")||hit("army")||hit("construction")||hit("politics")||hit("economy")||hit("diplomacy");
+                    if(panel) {
+                        const int ep=economicPanel;const bool tr=tradePanel,mi=militaryPanel,co=constructionPanel;
+                        economicPanel=0;tradePanel=militaryPanel=constructionPanel=diplomacyPanel=false;constructionPlacement=false;
+                        if(hit("trade")){tradePanel=!tr;tradeForecast.reset();}
+                        if(hit("resources")){economicPanel=ep==2?0:2;resourceForecast.reset();}
+                        if(hit("research"))economicPanel=ep==4?0:4;
+                        if(hit("production"))economicPanel=ep==3?0:3;
+                        if(hit("economy"))economicPanel=ep==1?0:1;
+                        if(hit("army"))militaryPanel=!mi;
+                        if(hit("construction"))constructionPanel=!co;
+                        if(hit("politics"))openCountry(player);
+                        if(hit("diplomacy")){openDiplomacy();openCountryList();}
+                        vehicleUi.open=false;productionUi.cancelPointerCapture();cancelFrontDrawing();continue;
+                    }
+                }
                 if (!playing && menuPage == MenuPage::main && !generator.valid() && key->code == Key::Enter) {
                     if (setup) { commitLobbyText(); dropdown = -1; }
                     else setup = true;
                     continue;
                 }
-                if (key->code == Key::Escape) {
+                if (key->code == Key::Escape || controls.hit("menu",*key)) {
                     if (menuPage == MenuPage::settings) {
-                        if (resolutionOpen) resolutionOpen = false;
+                        if (graphicsSettings) graphicsSettings=false;
+                        else if (resolutionOpen) resolutionOpen = false;
                         else { menuPage = MenuPage::main; activeSlider = -1; }
+                    } else if(playing && !pauseMenu && (wingAreaMode||wingRebaseMode||missionMenuWing>=0||riskMenuWing>=0||targetingWing>=0||editingWing>=0)) {
+                        wingAreaMode=wingRebaseMode=false;missionMenuWing=riskMenuWing=targetingWing=editingWing=-1;
+                    } else if(playing && !pauseMenu && (economicPanel||tradePanel||constructionPanel||militaryPanel||diplomacyPanel)) {
+                        economicPanel=0;tradePanel=constructionPanel=militaryPanel=diplomacyPanel=false;
                     } else if (playing && selectedBattle >= 0) selectedBattle = -1;
                     else if (playing && !pauseMenu && (movingDefense >= 0 || !selectedDefense.empty())) {
                         movingDefense = -1;
                         selectedDefense.clear();
                         aviationMessage.clear();
+                    } else if(playing && !pauseMenu && (!selectedDivisions.empty()||!selectedWings.empty()||!selectedTiles.empty())) {
+                        selectedDivisions.clear();selectedWings.clear();selectedWing=-1;selectedTiles.clear();syncArmySelection();
                     } else if (playing) pauseMenu = !pauseMenu;
+                    else if (lan.isHost() && !generator.valid() && dropdown < 0) confirmation=Confirmation::dissolveLobby;
                     else if (dropdown >= 0) dropdown = -1;
                     else if (!generator.valid()) { setup = false; menuPage = MenuPage::main; }
                 }
-                if (playing && key->code >= Key::Num1 && key->code <= Key::Num5)
-                    simulation.setSpeed(1 + static_cast<int>(key->code) - static_cast<int>(Key::Num1));
+
             }
             if (const auto* button = event->getIf<sf::Event::MouseButtonPressed>()) {
                 if (countryModalOpen()) {
@@ -15905,7 +16671,8 @@ int main(int argc, char** argv) try {
                     if (button->button == sf::Mouse::Button::Left && button->position.y >= 94) {
                         const int tile = tileAtWorldPosition(world.size,window.mapPixelToCoords(button->position,camera));
                         if (frontMode == FrontMode::automatic) {
-                            if (world.setArmyFront(player,drawingFrontArmy,{tile},true,true)) cancelFrontDrawing();
+                            if (lan.isClient() ? sendLan({LanOrder::setFront,drawingFrontArmy,3,{tile}}) :
+                                world.setArmyFront(player,drawingFrontArmy,{tile},true,true)) cancelFrontDrawing();
                         } else {
                             frontPreview.clear();
                             extendFrontPreview(tile);
@@ -15998,7 +16765,7 @@ int main(int argc, char** argv) try {
                             economicPanel = constructionPanel || tradePanel ? 0 : 2;
                             constructionPlacement = false;
                             if (item.action == WarningAction::supply) setMapLayer(MapLayer::supply);
-                            selectedMapResource = {};
+                            selectedMapResource.clear();
                             resourceScroll = 0;
                             resourceMapDirty = constructionMapDirty = true;
                             resourceForecast.reset();
@@ -16032,6 +16799,7 @@ int main(int argc, char** argv) try {
                             if (row == 0) setup = true;
                             if (row == 1 && resumable) playing = true;
                             if (row == 2) openSaves(hoi5::save::Browser::Mode::load);
+                            if (row == 3) openLanBrowser();
                             if (row == 4) openSettings();
                             if (row == 5) menuPage = MenuPage::help;
                             if (row == 6) window.close();
@@ -16049,11 +16817,12 @@ int main(int argc, char** argv) try {
                             else if(std::abs(y-(cy-95))<=16){activeSlider=2;updateSlider(x);}
                             else if(y>=cy-60&&y<cy-20)settings.movingSun=!settings.movingSun;
                             else if(y>=cy&&y<cy+40)settings.visualWind=!settings.visualWind;
-                            else if(y>=cy+60&&y<cy+100) {
+                            else if(std::abs(y-(cy+85))<=16){activeSlider=3;updateSlider(x);}
+                            else if(y>=cy+120&&y<cy+160) {
                                 pendingGpuPreference=(pendingGpuPreference+1)%3;
                                 gpuPreferenceStatus.clear();
                             }
-                            else if(y>=cy+180&&y<cy+224){
+                            else if(y>=cy+240&&y<cy+284){
                                 if(x>=cx+10)graphicsSettings=false;
                                 else if(x<cx-10){
                                     settings.soundVolume=soundVolume;settings.musicVolume=musicVolume;settings.fullscreen=fullscreen;settings.resolution=resolution;
@@ -16083,7 +16852,7 @@ int main(int argc, char** argv) try {
                         } else if (y >= cy+38 && y < cy+80) {
                             if (x < cx-10) pendingFullscreen = !pendingFullscreen;
                             else if (x >= cx+10) resolutionOpen = true;
-                        } else if (y >= cy+111 && y < cy+155) {
+                        } else if (y >= cy+231 && y < cy+275) {
                             if (x >= cx+10) menuPage = MenuPage::main;
                             else if (x < cx-10) {
                                 if (pendingResolution != resolution || pendingFullscreen != fullscreen) {
@@ -16101,15 +16870,20 @@ int main(int argc, char** argv) try {
                                 }
                                 pendingFullscreen = fullscreen;
                                 settings.soundVolume=soundVolume;settings.musicVolume=musicVolume;settings.fullscreen=fullscreen;settings.resolution=resolution;
+                                settings.autosaveInterval=pendingAutosave;
                                 const bool saved = hoi5::saveSettings(settingsPaths,settings);
                                 if (!saved)
                                     std::cerr << "Could not save HOI5 settings: " << settingsPaths.preferred
                                               << " or " << settingsPaths.portable << '\n';
                             }
-                        } else if(y>=cy+175&&y<cy+217) {
+                        } else if(y>=cy+111&&y<cy+153) {
                             graphicsSettings=true;
                             pendingGpuPreference=settings.gpuPreference;
                             gpuPreferenceStatus.clear();
+                        }else if(y>=cy+165&&y<cy+207)controlScreen.begin(controls);
+                        else if(y>=cy-172 && y<cy-132) {
+                            const int count=int(hoi5::save::autosaveLabels.size());
+                            pendingAutosave=(pendingAutosave+(x<cx-182 ? count-1 : 1))%count;
                         }
                         continue;
                     } else if (menuPage == MenuPage::help &&
@@ -16119,6 +16893,29 @@ int main(int argc, char** argv) try {
                 } else if (!playing && !generator.valid() && setup && button->button == sf::Mouse::Button::Left) {
                     const auto point = sf::Vector2f(button->position);
                     commitLobbyText();
+                    if (lan.isHost() && lobbyButton(false).contains(point)) {confirmation=Confirmation::dissolveLobby;continue;}
+                    if (lan.isHost() && lobbyLanButton(0).contains(point)) {
+                        setup = false;dropdown = -1;
+                        openSaves(hoi5::save::Browser::Mode::load);continue;
+                    }
+                    if (lan.isHost() && lobbyLanButton(1).contains(point) && lobbySelected >= 0) {
+                        lan.replaceWithBot(lobbySelected);lanAssignment=-1;continue;
+                    }
+                    if (lan.isHost() && lobbyLanButton(2).contains(point) && lobbySelected >= 0 &&
+                        !lan.lobby.players[lobbySelected].empty()) {
+                        lanAssignment = lanAssignment == lobbySelected ? -1 : lobbySelected;continue;
+                    }
+                    if (lanSavedWorld) {
+                        if (lobbyButton(true).contains(point)) {confirmation=Confirmation::startLobby;continue;}
+                        for (int i=lobbyScroll;i<std::min(countries,lobbyScroll+lobbyVisibleRows());++i)
+                            for (int col=0;col<4;++col) if (lobbyRow(i,col).contains(point)) {
+                                lobbySelected=i;
+                                if (lanAssignment>=0 && assignLobbyPlayer(lanAssignment,i)) lanAssignment=-1;
+                                else if (col==2 && lan.lobby.players[i].empty() && lan.lobby.capitals[i]>=0)
+                                    lobbyLevels[i]=(lobbyLevels[i]+2)%5-1;
+                            }
+                        continue;
+                    }
                     if(dropdown<0&&setupField(3).contains(point)){
                         dropdown=-1;lobbyEdit=3;lobbyText=sf::String(lobbySeedText);continue;
                     }
@@ -16135,19 +16932,26 @@ int main(int argc, char** argv) try {
                                 resetLobbySlots(std::span(lobbySlots).first(countries));
                             }
                             if (dropdown == 2 && sizeChoice != choice) {
+                                if (lan.isHost() && int(std::ranges::count_if(lan.lobby.players,[](const auto& name){return !name.empty();})) >
+                                    lobbyCapacity(sizes[choice])) {dropdown=-1;continue;}
                                 sizeChoice = choice;
-                                countries = std::min(countries,lobbyCapacity(sizes[sizeChoice]));
+                                countries = lan.isHost() ? lobbyCapacity(sizes[sizeChoice]) : std::min(countries,lobbyCapacity(sizes[sizeChoice]));
+                                lobbyScroll = 0;
                                 lobbySelected = std::min(lobbySelected,countries-1);
                                 resetLobbySlots(std::span(lobbySlots).first(countries));
                                 spawnTiles = lobbySpawnTiles(sizes[sizeChoice],lobbySeed);
-                                lobbyLand = previewTerrain();
+                                lobbyLand = previewTerrain(sizes[sizeChoice]);
                             }
                         }
                         dropdown = -1;
                     } else {
                         for (int field=0;field<3;++field)
-                            if (setupField(field).contains(point)) dropdown=field;
-                        if (lobbyButton(true).contains(point)) startGame();
+                            if ((!lan.isHost() || field!=1) && setupField(field).contains(point)) dropdown=field;
+                        if (lobbyButton(true).contains(point)) {
+                            if(lan.isHost()) confirmation=Confirmation::startLobby;
+                            else startGame();
+                            continue;
+                        }
                         if (lobbyButton(false).contains(point)) setup = false;
                         int nearestSlot = -1;
                         float nearestDistance = 196.f;
@@ -16162,11 +16966,12 @@ int main(int argc, char** argv) try {
                             selectLobbySpawn(std::span(lobbySlots).first(countries),nearestSlot,lobbySelected);
                             continue;
                         }
-                        for (int i = 0; i < countries; ++i) {
+                        for (int i = lobbyScroll; i < (lan.isHost() ? std::min(countries,lobbyScroll+lobbyVisibleRows()) : countries); ++i) {
                             for (int col = 0; col < 4; ++col) if (lobbyRow(i,col).contains(point)) {
                                 lobbySelected = i;
-                                if (col < 2) lobbyEdit = col;
-                                if (col == 2 && i > 0) lobbyLevels[i] = (lobbyLevels[i]+2)%5-1;
+                                if (lanAssignment>=0 && assignLobbyPlayer(lanAssignment,i)) {lanAssignment=-1;continue;}
+                                if (col < 2 && (!lan.isHost() || lan.lobby.players[i].empty())) lobbyEdit = col;
+                                if (col == 2 && (lan.isHost() ? lan.lobby.players[i].empty() : i>0)) lobbyLevels[i] = (lobbyLevels[i]+2)%5-1;
                                 if (col == 3) lobbyTeams[i] = (lobbyTeams[i]+1)%(countries+1);
                             }
                         }
@@ -16231,7 +17036,7 @@ int main(int argc, char** argv) try {
                                     showWeatherMessage = true;
                                     (void)weatherMessage.restart();
                                 } else {
-                                    setMapLayer(static_cast<MapLayer>(i));
+                                    previousHotkeyLayer=mapLayer;setMapLayer(static_cast<MapLayer>(i));
                                     mapLayerMenu = false;
                                 }
                                 break;
@@ -16293,7 +17098,7 @@ int main(int argc, char** argv) try {
                     } else if (economicPanel == 2 && !selectedMapResource.empty() &&
                                resourceCardRect().contains(pointer)) {
                         if (resourceCardClose().contains(sf::Vector2f(button->position))) {
-                            selectedMapResource = {};
+                            selectedMapResource.clear();
                             resourceMapDirty = constructionMapDirty = true;
                         } else if (resourceCardTrade().contains(pointer)) {
                             tradePanel = true;
@@ -16305,7 +17110,7 @@ int main(int argc, char** argv) try {
                         if (y >= 136 && y < 198 && x >= 18 && x < 684) {
                             resourceCategory = (x-18)/224;
                             resourceScroll = 0;
-                            selectedMapResource = {};
+                            selectedMapResource.clear();
                             resourceMapDirty = constructionMapDirty = true;
                         } else if (x >= 42 && x < 652 && y >= resourceWarningsTop &&
                                    y < resourceWarningsTop+resourceWarningHeight*int(resourceWarnings.size())) {
@@ -16356,7 +17161,8 @@ int main(int argc, char** argv) try {
                             const int row = (y-constructionListTop)/constructionRowHeight;
                             if (constructionCancelButton(row).contains(pointer) && row < int(groups.size())) {
                                 const auto project = queue[groups[row].end-1];
-                                if (world.construction.cancel(player,project.tile,project.spec)) {
+                                if (lan.isClient() ? sendLan({LanOrder::cancelBuild,project.tile,project.spec}) :
+                                    world.construction.cancel(player,project.tile,project.spec)) {
                                     resourceForecast.reset();
                                     tradeForecast.reset();
                                     constructionMapDirty = resourceMapDirty = true;
@@ -16365,7 +17171,8 @@ int main(int argc, char** argv) try {
                             }
                             for (int direction : {-1,1}) {
                                 if (constructionPriorityButton(row,direction).contains(pointer) &&
-                                    hoi5::Construction::moveGroup(queue,groups,row,direction)) {
+                                    (lan.isClient() ? sendLan({LanOrder::buildPriority,row,direction}) :
+                                    hoi5::Construction::moveGroup(queue,groups,row,direction))) {
                                     resourceForecast.reset();
                                     tradeForecast.reset();
                                 }
@@ -16420,6 +17227,7 @@ int main(int argc, char** argv) try {
                                 hexScroll = 0;
                                 hexResourcesExpanded = false;
                             }
+                            if(selectedWing>=0){selectedDivisions.clear();selected=-1;}
                             aircraftPanel = selectedWing >= 0 || wingCreationOpen;
                             editingWing = -1;
                             targetingWing = -1;
@@ -16430,7 +17238,8 @@ int main(int argc, char** argv) try {
                                airY < wingCreationBottom() && airY >= wingCreationBottom()-wingRiskMenuHeight) {
                         const int offset = airY-(wingCreationBottom()-wingRiskMenuHeight+29);
                         if (airX >= 20 && airX < 420 && offset >= 0 && offset/27 < int(wingRiskOptions.size()) && offset%27 < 24) {
-                            for (int index : selectedWings)
+                            if(lan.isClient())sendLan({LanOrder::setWingRisk,0,int(wingRiskOptions[offset/27].first),{selectedWings.begin(),selectedWings.end()}});
+                            else for (int index : selectedWings)
                                 world.air.wings[index].risk = wingRiskOptions[offset/27].first;
                             riskMenuWing = -1;
                         }
@@ -16441,7 +17250,8 @@ int main(int argc, char** argv) try {
                             const int row = offset/27;
                             if (const auto* enabled = wingMission(world.air.wings[selectedWing],row)) {
                                 const bool enable = !*enabled;
-                                for (int index : selectedWings)
+                                if(lan.isClient())sendLan({LanOrder::setWingMission,row,enable,{selectedWings.begin(),selectedWings.end()}});
+                                else for (int index : selectedWings)
                                     if (auto* mission = wingMission(world.air.wings[index],row)) *mission = enable;
                             }
                         }
@@ -16451,8 +17261,11 @@ int main(int argc, char** argv) try {
                         const int top = wingCreationBottom()-52-34*int(rows.size());
                         const int row = (airY-top-40)/34;
                         if (airY >= top+40 && row < int(rows.size()) && airX >= 250 && airX < 410)
-                            if(!world.airWingModels.contains(editingWing))
-                                world.air.transferAircraft(world.tiles,editingWing,rows[row],wingEditDeltas[(airX-250)/40]);
+                            if(!world.airWingModels.contains(editingWing)) {
+                                const int delta=wingEditDeltas[(airX-250)/40];
+                                if(lan.isClient())sendLan({LanOrder::transferAircraft,editingWing,rows[row],{},"",double(delta)});
+                                else world.air.transferAircraft(world.tiles,editingWing,rows[row],delta);
+                            }
                     } else if (wingCreationOpen && airX >= 10 && airX < 430 && airY < wingCreationBottom() &&
                                airY >= wingCreationBottom()-96-30*std::max(1,int(wingCreationRows().size()))) {
                         const auto rows = wingCreationRows();
@@ -16472,6 +17285,11 @@ int main(int argc, char** argv) try {
                             }
                             else if (airX >= 308 && airX < 418 && limit > 0) {
                                 const int preferred = selectedWing >= 0 ? world.air.wings[selectedWing].base : -1;
+                                if(lan.isClient()) {
+                                    if(sendLan({LanOrder::createWing,wingCreationType,wingCreationCount,selectedTiles,"",double(preferred)}))
+                                        wingCreationOpen=false;
+                                    continue;
+                                }
                                 const int wing = world.air.createWing(world.tiles,player,wingCreationType,
                                     wingCreationCount,selectedTiles,preferred);
                                 if (wing >= 0) {
@@ -16525,7 +17343,8 @@ int main(int argc, char** argv) try {
                                 const double step = hoi5::Market::orderStep(keys[row],shift,control);
                                 const double monthly = hoi5::Market::monthlyCapacity(world.tiles,world.profiles)[player];
                                 const double limit = buy ? monthly : monthly*2*world.diplomacy.countries[player].exportLimit;
-                                if (world.market.changeContract(player,keys[row],buy,i%2 ? step : -step,limit)) {
+                                if (lan.isClient() ? sendLan({LanOrder::trade,buy,int(shift)+2*int(control)+4*int(i%2==0),{},std::string(keys[row])}) :
+                                    world.market.changeContract(player,keys[row],buy,i%2 ? step : -step,limit)) {
                                     tradeForecast.reset();
                                     resourceForecast.reset();
                                     {
@@ -16539,9 +17358,11 @@ int main(int argc, char** argv) try {
                     } else if (y >= 92 && y < 164 && x >= panel && x < panel+300) {
                         const int local = x-panel;
                         if (y >= 130 && y < 154) {
-                            if (local >= 14 && local < 42) simulation.changeSpeed(-1);
-                            if (local >= 48 && local < 86) simulation.togglePause();
-                            if (local >= 92 && local < 120) simulation.changeSpeed(1);
+                            if (!lan.isClient()) {
+                                if (local >= 14 && local < 42) simulation.changeSpeed(-1);
+                                if (local >= 48 && local < 86) simulation.togglePause();
+                                if (local >= 92 && local < 120) simulation.changeSpeed(1);
+                            }
                         }
                     } else if (aircraftPanel && selectedWing >= 0 && airX >= 290 && airX < 416 &&
                                airY >= int(window.getSize().y)-79 && airY < int(window.getSize().y)-55) {
@@ -16627,7 +17448,9 @@ int main(int argc, char** argv) try {
                             using Key = sf::Keyboard::Key;
                             const int steps = sf::Keyboard::isKeyPressed(Key::LShift) || sf::Keyboard::isKeyPressed(Key::RShift) ? 5 : 1;
                             int added = 0;
-                            for (; added < steps; ++added) {
+                            if (lan.isClient()) {
+                                constructionMessage = sendLan({LanOrder::build,cell,buildingSpec,{},"",double(steps)})?"Заявка отправлена":lan.status;
+                            } else for (; added < steps; ++added) {
                                 constructionMessage = world.construction.enqueue(world.tiles,world.size,player,cell,buildingSpec,
                                     world.profiles[player].buildEfficiency);
                                 if (!constructionMessage.empty()) break;
@@ -16651,8 +17474,11 @@ int main(int argc, char** argv) try {
                             const auto unit = std::ranges::find(world.air.defense,movingDefense,&hoi5::AirDefense::id);
                             if (unit == world.air.defense.end() || !canSelectDefense(*unit)) movingDefense = -1;
                             else if (tile >= 0) {
-                                bool accepted;
-                                aviationMessage = world.orderAirDefenseMove(*unit,tile,&accepted);
+                                bool accepted=false;
+                                if(lan.isClient()) {
+                                    accepted=sendLan({LanOrder::moveDefense,tile,0,{unit->id}});
+                                    aviationMessage=accepted?"Приказ отправлен":lan.status;
+                                } else aviationMessage = world.orderAirDefenseMove(*unit,tile,&accepted);
                                 if (accepted) {
                                     selectedDefense = {unit->id};
                                     movingDefense = -1;
@@ -16668,7 +17494,8 @@ int main(int argc, char** argv) try {
                                 changed = editWingArea(tile,shift ? World::AirAreaEdit::add : World::AirAreaEdit::replace);
                                 if (changed && !shift) wingAreaMode = false;
                             } else {
-                                for (int index : selectedWings)
+                                if(lan.isClient())changed=sendLan({LanOrder::rebaseWing,tile,0,{selectedWings.begin(),selectedWings.end()}});
+                                else for (int index : selectedWings)
                                     changed |= world.air.rebaseWing(world.tiles,index,tile,&aviationMessage,
                                         world.tiles[tile].owner >= 0 &&
                                         world.diplomacy.canTransit(world.air.wings[index].owner,world.tiles[tile].owner));
@@ -16717,6 +17544,7 @@ int main(int argc, char** argv) try {
                                     if (!shift || !selectedDivisions.erase(index)) selectedDivisions.insert(index);
                             }
                             selected = selectedDivisions.empty() ? -1 : *selectedDivisions.begin();
+                            if(selected>=0){selectedWings.clear();selectedWing=-1;aircraftPanel=false;wingAreaMode=wingRebaseMode=false;syncArmySelection();}
                             selectedTiles.clear();
                         }
                     }
@@ -16738,7 +17566,9 @@ int main(int argc, char** argv) try {
                 release && release->button == sf::Mouse::Button::Left && frontDrag) {
                 extendFrontPreview(tileAtWorldPosition(world.size,window.mapPixelToCoords(release->position,camera)));
                 if (frontMode == FrontMode::offensive)
-                    world.setArmyOffensive(player,drawingFrontArmy,std::move(frontPreview));
+                    if (lan.isClient()) sendLan({LanOrder::setOffensive,drawingFrontArmy,0,std::move(frontPreview)});
+                    else world.setArmyOffensive(player,drawingFrontArmy,std::move(frontPreview));
+                else if (lan.isClient()) sendLan({LanOrder::setFront,drawingFrontArmy,frontMode==FrontMode::custom?2:0,std::move(frontPreview)});
                 else world.setArmyFront(player,drawingFrontArmy,std::move(frontPreview),false,frontMode == FrontMode::custom);
                 cancelFrontDrawing();
                 continue;
@@ -16768,6 +17598,9 @@ int main(int argc, char** argv) try {
                             const sf::FloatRect hit(point-half,half*2.f);
                             const bool hitBattery = std::ranges::any_of(world.air.defense,[&](const auto& unit) {
                                 return canSelectDefense(unit) && hit.contains(defensePixel(unit));
+                            }) || std::ranges::any_of(world.strategic.batteries,[&](const auto& battery) {
+                                const auto point=sf::Vector2f(window.mapCoordsToPixel(center(battery.tile%world.size,battery.tile/world.size)+sf::Vector2f{0,42},camera));
+                                return battery.owner==player && battery.health>0 && hit.contains(point);
                             });
                             if (hitBattery) selectDefense(hit,pendingHexShift);
                             else {
@@ -16795,6 +17628,7 @@ int main(int argc, char** argv) try {
                             selectedTiles.push_back(pendingHexTile);
                     }
                     selected = selectedDivisions.empty() ? -1 : *selectedDivisions.begin();
+                            if(selected>=0){selectedWings.clear();selectedWing=-1;aircraftPanel=false;wingAreaMode=wingRebaseMode=false;syncArmySelection();}
                 }
                 divisionDragStart.reset();
                 divisionDragActive = false;
@@ -16848,7 +17682,8 @@ int main(int argc, char** argv) try {
                         if (nearest >= 0 && !(p.x >= 20 && p.x < 20+constructionPanelWidth && p.y >= 90 &&
                             p.y < 500+(150+constructionRowHeight*std::max(4,rows))) &&
                             (selectedTiles.empty() || !hexPanelRect().contains(sf::Vector2f(p))) &&
-                            world.construction.cancel(player,nearest,buildingSpec)) {
+                            (lan.isClient() ? sendLan({LanOrder::cancelBuild,nearest,buildingSpec}) :
+                                world.construction.cancel(player,nearest,buildingSpec))) {
                             constructionMessage = "Заявка отменена";
                             resourceForecast.reset();
                             tradeForecast.reset();
@@ -16867,7 +17702,8 @@ int main(int argc, char** argv) try {
                     } else if (selected >= 0) {
                         using Key = sf::Keyboard::Key;
                         const bool append = sf::Keyboard::isKeyPressed(Key::LShift) || sf::Keyboard::isKeyPressed(Key::RShift);
-                        world.orderSelectedDivisions(selectedDivisions,nearest,append);
+                        if (lan.isClient()) sendLan({LanOrder::moveDivisions,nearest,append,{selectedDivisions.begin(),selectedDivisions.end()}});
+                        else world.orderSelectedDivisions(selectedDivisions,nearest,append);
                     }
                 }
                 dragging = false;
@@ -16931,17 +17767,65 @@ int main(int argc, char** argv) try {
             }
         }
         if (!window.isOpen()) break;
-        if (generator.valid() && generator.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        if (generator.valid() && generator.wait_for(std::chrono::seconds(0)) != std::future_status::timeout) {
             try {
-                world = generator.get();
+                auto generated = generator.get();
+                if (std::exchange(lanLoadPending,false)) {
+                    if (std::ranges::count_if(generated.capitals,[](int tile){return tile>=0;}) <
+                        std::ranges::count_if(lan.lobby.players,[](const auto& name){return !name.empty();}))
+                        throw std::runtime_error("В сохранении меньше действующих стран, чем игроков в лобби");
+                    lanSavedWorld.emplace(std::move(generated));
+                    lanSavedClock = *loadedClock;
+                    stagedLanSavePath=std::exchange(pendingSavePath,{});
+                    loadedClock.reset();
+                    lobbySeed = lanSavedWorld->campaignSeed;
+                    lobbySeedText = std::to_string(lobbySeed);
+                    difficulty = lanSavedWorld->difficulty;
+                    countries = int(lanSavedWorld->profiles.size());
+                    lobbyNames = {};
+                    lobbyTeams = {};
+                    lobbyLevels.fill(-1);
+                    std::ranges::copy(lanSavedWorld->lobbyTeams,lobbyTeams.begin());
+                    std::ranges::copy(lanSavedWorld->lobbyDifficulty,lobbyLevels.begin());
+                    if (lanSavedWorld->lobbyNames) std::ranges::copy(*lanSavedWorld->lobbyNames,lobbyNames.begin());
+                    for (int country=0;country<countries;++country) {
+                        lobbyNames[country][0] = lanSavedWorld->countryNames[country];
+                        lobbyNames[country][1] = lanSavedWorld->rulers[country];
+                    }
+                    lan.setLobby(currentLanLobby());
+                    lanPreview.reset();
+                    syncLanLobby();
+                    lobbySelected = lan.country();
+                    lobbyScroll = 0;
+                    lanAssignment = -1;
+                    setup = true;
+                    menuPage = MenuPage::main;
+                    continue;
+                }
+                world = std::move(generated);
+                currentSavePath=std::exchange(pendingSavePath,{});
+                const auto campaignKey=lan.resume ? "LAN-"+std::to_string(lan.resume->id)+"-"+std::to_string(player+1) :
+                    std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+                defaultCampaignPath=savesDirectory/("Campaign-"+std::to_string(world.campaignSeed)+"-"+campaignKey+".h5save");
+                if(lanClientSmoke) lanSmokeTiles=world.tiles.data();
+                autosaveInterval=-1;
+                autosaveError.clear();
+                if (std::exchange(lanStarting,false)) {
+                    if (!lanSeedTerrain) std::ranges::copy_n(lobbyLevels.begin(),maxLobbyCountries,world.lobbyDifficulty.begin());
+                    auto state = lan.lobby;
+                    state.started = true;
+                    lan.setLobby(std::move(state));
+                    hoi5::lan::assignControllers(world,lan.lobby,lan.country());
+                    nextLanSnapshot = {};
+                }
                 strategicUi=StrategicPanel{};
                 closeCountryDetail();showDeferredOffer.reset();developerMenu.open=false;
                 mapPoliticsDay=-1;mapPoliticsRevision=0;automaticForecastDay=-1;
                 resourceProblems={};incomingExpeditionArmy=0;
-                if (!loadedClock) world.news.startLog(directory/"logs"/"world-news.txt",
+                if (!loadedClock && !lan.isClient()) world.news.startLog(directory/"logs"/"world-news.txt",
                     std::span(world.countryNames).first(world.profiles.size()),
                     std::span(world.rulers).first(world.profiles.size()));
-                if (loadedClock) world.news.resumeLog(directory/"logs"/"world-news.txt");
+                if (loadedClock && !lan.isClient()) world.news.resumeLog(directory/"logs"/"world-news.txt");
                 if (music) music->newWorld();
                 (void)musicReview.restart();
                 tradePanel = diplomacyPanel = false;
@@ -16989,7 +17873,7 @@ int main(int argc, char** argv) try {
                 resourceCategory = 0;
                 groundResources.clear();
                 groundResourcesDirty = true;
-                selectedMapResource = {};
+                selectedMapResource.clear();
                 resourceMapDirty = true;
                 economyPanelProgress = 0;
                 map = makeMap(world);
@@ -17024,27 +17908,22 @@ int main(int argc, char** argv) try {
                 warningBounds.clear();
                 topWarnings.clear();
             } catch (const std::exception& error) {
+                lanStarting = lanLoadPending = false;
+                pendingSavePath.clear();
+                if (lan.isHost() && !lan.lobby.started) {setup=true;menuPage=MenuPage::main;}
                 loadedClock.reset();
                 errorMessage = "Не удалось загрузить или создать мир: "+std::string(error.what());
                 std::cerr << "World generation failed: " << errorMessage << '\n';
             }
         }
-        const bool loading = generator.valid();
-        const auto size = sf::Vector2f(window.getSize());
-        const sf::View gui(sf::FloatRect({0.f, 0.f}, size));
-        struct HoverHelp { std::string title; std::vector<std::string> lines; };
-        std::optional<HoverHelp> hoverHelp;
-        auto drawStart = DebugClock::now();
-        window.clear({18,24,31});
-        gpuProfiler.begin(debug,debug.visible||renderBenchmark);
-        if (playing && !(pauseMenu && (menuPage == MenuPage::settings || menuPage == MenuPage::saves))) {
-            if (!pauseMenu) {
-                world.airVisualSeconds += simulation.airVisualDelta(frameSeconds,pauseMenu);
-                const int previousTick = simulation.tickCount;
+        if (!playing && setup && lan.isHost() && !generator.valid()) lan.setLobby(currentLanLobby());
+        const int previousTick = simulation.tickCount;
+        if (playing && (!pauseMenu || lan.isHost())) {
+            world.airVisualSeconds += simulation.airVisualDelta(frameSeconds,pauseMenu && !lan.isHost());
+            if (!lan.isClient()) {
                 const auto stepsStart = DebugClock::now();
                 simulation.update(dt, [&](int hours) {
-                    const auto rotation = simulation.pendingMarketTicks
-                        ? std::optional{simulation.marketTickCount} : std::nullopt;
+                    const auto rotation = simulation.pendingMarketTicks ? std::optional{simulation.marketTickCount} : std::nullopt;
                     simulation.pendingMarketTicks = 0;
                     world.advance(hours,&debug,rotation);
                     if (const auto* policy = protestPolicy(); !renderBenchmark && policy && policy->protestDay >= 3)
@@ -17055,6 +17934,72 @@ int main(int argc, char** argv) try {
                     }
                 });
                 debug.record("server_steps",stepsStart);
+            }
+        }
+        if (playing && lan.isHost() && lan.hasRemotePlayers() && hoi5::lan::Clock::now() >= nextLanSnapshot) {
+            const auto captureStart = hoi5::lan::Clock::now();
+            lan.publish(hoi5::lan::encodeWorld(world,simulation,lanSeedTerrain));
+            const auto done = hoi5::lan::Clock::now();
+            nextLanSnapshot = done+std::clamp((done-captureStart)*12,
+                hoi5::lan::Clock::duration(std::chrono::milliseconds(750)),
+                hoi5::lan::Clock::duration(std::chrono::seconds(4)));
+        }
+        if(autosave.valid() && autosave.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+            try {autosave.get();autosaveError.clear();}
+            catch(const std::exception& error) {
+                autosaveError="Не удалось записать автосохранение";
+                std::cerr << "Autosave: " << error.what() << '\n';
+            }
+        }
+        if(playing && (!smoke || lanClientSmoke) && !defaultCampaignPath.empty()) {
+            if(autosaveInterval!=settings.autosaveInterval) {
+                autosaveInterval=settings.autosaveInterval;
+                nextAutosaveHour=hoi5::save::nextAutosaveHour(simulation.elapsedHours,autosaveInterval);
+            }
+            if(autosaveInterval && simulation.elapsedHours>=nextAutosaveHour && !autosave.valid()) {
+                nextAutosaveHour=hoi5::save::nextAutosaveHour(simulation.elapsedHours,autosaveInterval);
+                const auto path=hoi5::save::autosavePath(currentSavePath.empty()?defaultCampaignPath:currentSavePath);
+                try {
+                    if(lan.isClient()) {
+                        if(lastAppliedSnapshot) autosave=std::async(std::launch::async,[path,snapshot=lastAppliedSnapshot,
+                            country=player,players=lan.lobby.players] {
+                            hoi5::lan::TerrainCache terrain;
+                            hoi5::SimulationClock clock;
+                            auto copy=hoi5::lan::decodeWorld(*snapshot,clock,terrain);
+                            copy.controlledCountry=country;
+                            copy.useLanNicknames(players);
+                            copy.refreshControlledSummary();
+                            hoi5::save::writeGame(path,copy,clock,true);
+                        });
+                    } else {
+                        auto capture=hoi5::save::captureGame(world,simulation);
+                        autosave=std::async(std::launch::async,[path,capture=std::move(capture)] {
+                            hoi5::save::writeCapturedGame(path,capture,true);
+                        });
+                    }
+                } catch(const std::exception& error) {
+                    autosaveError="Не удалось подготовить автосохранение";
+                    std::cerr << "Autosave: " << error.what() << '\n';
+                }
+            }
+        }
+        const bool loading = generator.valid();
+        const auto size = sf::Vector2f(window.getSize());
+        const sf::View gui(sf::FloatRect({0.f, 0.f}, size));
+        const auto menuPointer=(!playing || pauseMenu) && window.hasFocus() ?
+            std::optional(sf::Vector2f(sf::Mouse::getPosition(window))) : std::nullopt;
+        const auto menuButton=[&](sf::Vector2f position,sf::Vector2f extent,bool enabled=true,
+                                  sf::Color fill={30,39,50},sf::Color border={92,112,136}) {
+            const sf::FloatRect rect{position,extent};
+            drawMenuButton(window,rect,enabled && menuPointer && rect.contains(*menuPointer),fill,border);
+        };
+        struct HoverHelp { std::string title; std::vector<std::string> lines; };
+        std::optional<HoverHelp> hoverHelp;
+        auto drawStart = DebugClock::now();
+        window.clear({18,24,31});
+        gpuProfiler.begin(debug,debug.visible||renderBenchmark);
+        if (playing && !(pauseMenu && (menuPage == MenuPage::settings || menuPage == MenuPage::saves))) {
+            if (!pauseMenu) {
                 if (!renderBenchmark && world.surrenderResult && !countryModalOpen()) {
                     surrenderOutcome = *world.surrenderResult;
                     world.surrenderResult.reset();
@@ -17097,11 +18042,11 @@ int main(int argc, char** argv) try {
             {
                 hoi5::DebugMeasure timing(&debug,"camera");
                 using Key = sf::Keyboard::Key;
-                if (window.hasFocus() && !countryModalOpen()) {
-                    if (sf::Keyboard::isKeyPressed(Key::Left)) target.x -= 300 * dt;
-                    if (sf::Keyboard::isKeyPressed(Key::Right)) target.x += 300 * dt;
-                    if (sf::Keyboard::isKeyPressed(Key::Up)) target.y -= 300 * dt;
-                    if (sf::Keyboard::isKeyPressed(Key::Down)) target.y += 300 * dt;
+                if (window.hasFocus() && !countryModalOpen() && !renderBenchmark && !pauseMenu && !controlScreen.open && !(vehicleUi.open&&vehicleUi.nameFocus) && !armyNameFocus && !equipmentField && !playerOffer() && !protestPolicy() && !developerMenu.open && !strategicJournal.open) {
+                    if ((controls.held("left") || controls.held("left_alt"))) target.x -= (controls.held("camera_fast")?900:300) * dt;
+                    if ((controls.held("right") || controls.held("right_alt"))) target.x += (controls.held("camera_fast")?900:300) * dt;
+                    if ((controls.held("up") || controls.held("up_alt"))) target.y -= (controls.held("camera_fast")?900:300) * dt;
+                    if ((controls.held("down") || controls.held("down_alt"))) target.y += (controls.held("camera_fast")?900:300) * dt;
                 }
                 target = clampCameraPosition(target);
                 camera.move((target - camera.getCenter()) * .3f);
@@ -17257,6 +18202,7 @@ int main(int argc, char** argv) try {
                 const auto nativeSurfaceStart=DebugClock::now();
                 visualSurface.setAirLayers(visualAircraft.trailTexture(),visualAircraft.planeTexture(),camera);
                 visualSurfaceReady=visualSurface.draw(world,window,camera,float(world.airVisualSeconds),settings);
+                if(!visualSurface.hasOverview()) window.draw(map);
                 debug.record("native_surface",nativeSurfaceStart);
             }
             if (!nativeTerrain && mapLayer == MapLayer::terrain && zoom >= .38f &&
@@ -17441,8 +18387,36 @@ int main(int argc, char** argv) try {
                 for (int index : selectedDivisions)
                     if (world.divisions[index].combat.strength > 0) drawDivisionRoute(window,world,world.divisions[index]);
             }
+            if(wingRebaseMode && selectedWing>=0) {
+                if(!rebaseHighlightsActive || rebaseHighlightHour!=simulation.elapsedHours || rebaseHighlightSelection!=selectedWings) {
+                    rebaseHighlights.clear();rebaseHighlightHour=simulation.elapsedHours;rebaseHighlightSelection=selectedWings;
+                    std::set<int> candidates;
+                    for(const auto& base:world.air.bases)candidates.insert(base.tile);
+                    for(int i=0;i<int(world.tiles.size());++i)if(world.tiles[i].buildings[hoi5::fieldHelipad].area>0)candidates.insert(i);
+                    for(int tile:candidates) {
+                        int host=world.tiles[tile].owner;
+                        if(host<0 || !world.diplomacy.canTransit(player,host))continue;
+                        hoi5::AirLayer preview;preview.wings=world.air.wings;preview.bases=world.air.bases;
+                        // Remove the selected wings from their old occupancy before placing them together.
+                        for(int i:selectedWings)preview.wings[i].base=-1;
+                        bool available=true;
+                        for(int i:selectedWings)available=preview.rebaseWing(world.tiles,i,tile,nullptr,true)&&available;
+                        rebaseHighlights.emplace_back(tile,available);
+                    }
+                }
+                rebaseHighlightsActive=true;
+                for(const auto& [tile,available]:rebaseHighlights) {
+                    sf::CircleShape marker(radius*.8f,6);marker.setOrigin({radius*.8f,radius*.8f});marker.setPosition(center(tile%world.size,tile/world.size));
+                    marker.setFillColor(available?sf::Color{40,230,110,95}:sf::Color{235,85,55,60});
+                    marker.setOutlineColor(available?sf::Color{90,255,140}:sf::Color{255,110,70});marker.setOutlineThickness(2.f/zoom);window.draw(marker);
+                }
+            }else rebaseHighlightsActive=false;
             drawWingAreaOverlay(window,world,map,selectedWings,wingAreaMode);
             std::erase_if(selectedDefense,[&](int id) {
+                if(id<0) {
+                    const auto* battery=world.missileBattery(-id-1);
+                    return !battery || battery->owner!=player || battery->health<=0;
+                }
                 const auto unit = std::ranges::find(world.air.defense,id,&hoi5::AirDefense::id);
                 return unit == world.air.defense.end() || !canSelectDefense(*unit);
             });
@@ -17541,6 +18515,18 @@ int main(int argc, char** argv) try {
             debug.record("ui_division_groups",countersStart);
             if (airDefenseOverlay) {
                 window.setView(camera);
+                for(const auto& battery:world.strategic.batteries)if(battery.health>0) {
+                    const auto point=center(battery.tile%world.size,battery.tile/world.size)+sf::Vector2f{0,42};
+                    if(!airVisible.contains(point))continue;
+                    const float markerSize=std::max(15.f,7.f/zoom);
+                    drawDefenseRing(window,point,markerSize,battery.owner==player?sf::Color(131,220,246):sf::Color(243,113,91),2.f/zoom);
+                    if(selectedDefense.contains(-battery.id-1)) {
+                        drawDefenseRing(window,point,markerSize*1.3f,sf::Color::Yellow,2.f/zoom);
+                        sf::VertexArray route(sf::PrimitiveType::LineStrip);route.append({point,sf::Color::Yellow});
+                        for(int tile:battery.route)route.append({center(tile%world.size,tile/world.size)+sf::Vector2f{0,42},sf::Color::Yellow});
+                        window.draw(route);
+                    }
+                }
                 for (const auto& unit : world.air.defense) {
                     const auto point = defenseIconPosition(world,unit);
                     if (!airVisible.contains(point)) continue;
@@ -18681,6 +19667,10 @@ int main(int argc, char** argv) try {
                     previewStock[key] += accepted; return accepted;
                 },{}, &preview);
                 productionUi.changed = [&] { world.rebuildEconomy(); resourceForecast.reset(); tradeForecast.reset(); };
+                productionUi.remoteEdit = {};
+                if(lan.isClient()) productionUi.remoteEdit=[&](auto edit,int line,std::string_view recipe,double amount) {
+                    sendLan({LanOrder::production,line,int(edit),{},std::string(recipe),amount});
+                };
                 productionUi.close = [&] { economicPanel = 0; };
                 productionUi.designer = [&](std::string_view family) {
                     const auto type=std::ranges::find(hoi5::aircraftTypes,family,&hoi5::AircraftType::key);
@@ -19330,7 +20320,8 @@ int main(int argc, char** argv) try {
                     button("Начать подготовку",18,int(y)-10,384,[&] {
                         if (armySite < 0) militaryMessage = "Сначала выберите гекс развёртывания на карте";
                         else {
-                            militaryMessage = world.train(player,armySite,armyType);
+                            militaryMessage = lan.isClient() ? (sendLan({LanOrder::recruit,armySite,armyType})?"Заявка отправлена":lan.status) :
+                                world.train(player,armySite,armyType);
                             if (militaryMessage == "Подготовка начата")
                                 militaryMessage = "Подготовка начата; люди, деньги и оснащение зарезервированы";
                             world.updateStatus();
@@ -19362,7 +20353,8 @@ int main(int argc, char** argv) try {
                         button("Отмена",336,int(y)-11,66,[&,id=project.id] {
                             const auto item = std::ranges::find(world.training,id,&TrainingProject::id);
                             if (item == world.training.end() || item->country != player) return;
-                            world.cancelTraining(std::size_t(item-world.training.begin()));
+                            if (lan.isClient()) sendLan({LanOrder::cancelRecruit,id});
+                            else world.cancelTraining(std::size_t(item-world.training.begin()));
                             militaryMessage = "Набор отменён; люди, оснащение и неистраченные деньги возвращены";
                             world.updateStatus();
                             armyHits.clear();
@@ -19910,7 +20902,9 @@ int main(int argc, char** argv) try {
                             if (offer.target == player) {
                                 for (const bool accept : {true,false})
                                     add(accept ? "Принять" : "Отклонить",[&,actor=offer.actor,action=offer.action,accept] {
-                                        foreignMessage = world.answerForeignOffer(actor,player,accept,action)
+                                        foreignMessage = lan.isClient() ?
+                                            (sendLan({LanOrder::answerOffer,actor,int(action),{},accept?"accept":""})?"Ответ отправлен":lan.status) :
+                                            world.answerForeignOffer(actor,player,accept,action)
                                             ? "Соглашение принято" : "Предложение отклонено";
                                         tradeForecast.reset();
                                         world.updateStatus();
@@ -20108,8 +21102,12 @@ int main(int argc, char** argv) try {
                         if (buy && world.profiles[player].budget <= 0) status += "Нет средств";
                         else if (buy && hoi5::freeStorage(world.capacities[player],stocks,key) <= 0) status += "Нет места на складе";
                         else if (!buy && amount <= 0) status += "Нет товара на складе";
+                        else if (!buy && world.untaggedMarketStock(player,key)<=1e-6)
+                            status += "На складе техника по чертежам: продавайте через рынок техники";
                         else if ((buy ? tradeMonthly : sellLimit) <= 0) status += "Нет торговой пропускной способности";
-                        else if (!buy && policy.exportLimit < 1) status += "Экспорт ограничен";
+                        else if (!buy && policy.exportLimit <= 0) status += "Экспорт запрещён политикой";
+                        else if (total(buy?tradeForecast->imports:tradeForecast->exports)>=(buy?tradeMonthly:sellLimit)-1e-6)
+                            status += "Общий лимит торговли занят другими товарами";
                         else {
                             bool partners = false, eligible = false;
                             for (const auto& contract : world.market.contracts) {
@@ -20125,9 +21123,10 @@ int main(int argc, char** argv) try {
                                 status += "Недостаточно средств на весь объём";
                             else if(buy && marketShortage)
                                 status += "На глобальном рынке дефицит этого ресурса";
-                            else status += "Недостаточно доступного объёма / лимита";
+                            else status += "Общий внешний лимит / доступные встречные заявки; спрос не равен оплаченным покупкам";
                         }
                     }
+                    status+=" · Исполнимо "+resourceAmountLabel(filled)+" / "+resourceAmountLabel(ordered)+" в месяц";
                     fittedBattleLabel(window,font,status,{290,y+58},13,720,ready ? sf::Color(170,210,180) : orderColor);
                 }
                 if (maxScroll > 0) {
@@ -20405,6 +21404,17 @@ int main(int argc, char** argv) try {
             if(militaryPanel && armyTab==ArmyTab::strategic && !pauseMenu && !countryModalOpen() && !playerOffer()) {
                 const auto previousView=window.getView();window.setView(gui);
                 const auto host=armyBounds();
+                strategicUi.remoteCancel={};
+                strategicUi.remoteStrike={};
+                if(lan.isClient()) {
+                    strategicUi.remoteCancel=[&](int id){return id<0?sendLan({LanOrder::deployLauncher}):sendLan({LanOrder::cancelStrike,id});};
+                    strategicUi.remoteStrike=[&](const hoi5::StrategicOrder& order) {
+                        std::vector<int> fields{order.origin,order.weapon,order.count,int(order.categories),order.nuclear,order.repeat,
+                            order.interval,order.maximumVolleys};
+                        fields.insert(fields.end(),order.targets.begin(),order.targets.end());
+                        return sendLan({LanOrder::launchStrike,order.source,int(order.platform),std::move(fields)});
+                    };
+                }
                 strategicUi.draw(window,font,world,player,{{float(host.position.x)+12,float(host.position.y)+108},
                     {float(host.size.x)-24,float(host.size.y)-120}});window.setView(previousView);
             }
@@ -20414,16 +21424,39 @@ int main(int argc, char** argv) try {
                 researchUi.close=[&]{economicPanel=0;};
                 researchUi.treasury=[&]{return world.profiles[player].budget;};
                 researchUi.switchBranch=[&](int slot,const std::string& id) {
+                    if(lan.isClient()) return sendLan({LanOrder::switchResearch,slot,0,{},id});
                     if(!world.switchResearchBranch(player,slot,id))return false;
                     resourceForecast.reset();tradeForecast.reset();return true;
                 };
+                researchUi.startResearch={};
+                researchUi.cancelResearch={};
+                if(lan.isClient()) {
+                    researchUi.startResearch=[&](int slot,const std::string& id,bool replace){return sendLan({LanOrder::startResearch,slot,replace,{},id});};
+                    researchUi.cancelResearch=[&](int slot){sendLan({LanOrder::cancelResearch,slot});};
+                }
                 researchUi.draw(window,font,world.research[player]);
             }
             if (pauseMenu) {
                 box(window,{0,0},size,{8,12,17,170});
                 const float x=size.x/2-150, y=size.y/2;
-                const std::array<std::string,5> entries{"Вернуться в игру","Сохранить игру","Загрузить игру","Настройки","Выйти в главное меню"};
-                for(int row=0;row<5;++row) {box(window,{x,y-130+55*row},{300,42},{30,39,50},{92,112,136});label(window,font,entries[row],{x+18,y-121+55*row},18);}
+                label(window,font,world.networkGame?"Мультиплеер LAN":"Одиночная сессия",{x,y-229},26);
+                const auto saveName=!currentSavePath.empty() ? hoi5::save::filenameText(currentSavePath) : lan.lobby.saveName;
+                if(!saveName.empty()) fittedBattleLabel(window,cardFont,"Сохранение · "+saveName,{x,y-167},17,420);
+                if(world.networkGame && lan.address())
+                    label(window,font,lan.address()->text(),{x,y-194},17);
+                if(!autosaveError.empty()) label(window,font,autosaveError,{x,y+158},16,{240,190,100});
+                const std::array<std::string,5> entries{"Вернуться в игру","Сохранить игру",
+                    lan.isClient() ? "Переподключиться" : "Загрузить игру","Настройки","Выйти в главное меню"};
+                for(int row=0;row<5;++row) {
+                    const bool enabled = row != 2 || (!lan.isHost() && (!lan.isClient() || lan.canReconnect()));
+                    menuButton({x,y-130+55*row},{300,42},enabled && confirmation==Confirmation::none);
+                    label(window,font,entries[row],{x+18,y-121+55*row},18,enabled?sf::Color::White:sf::Color{127,139,150});
+                }
+            }
+            if (const auto notice=lan.notification();world.networkGame && !notice.empty()) {
+                const sf::Vector2f position{size.x-310,172};
+                box(window,position,{298,29},{22,32,42,235},{75,98,116});
+                fittedBattleLabel(window,cardFont,std::string(notice),position+sf::Vector2f{8,14},15,282);
             }
         } else {
             window.setView(gui);
@@ -20431,21 +21464,68 @@ int main(int argc, char** argv) try {
             box(window,{0,0},{size.x,96},{20,29,38});
             box(window,{0,size.y-88},{size.x,88},{20,29,38});
             if (loading) label(window,font,loadedClock ? "Игра загружается" : "Мир генерируется",{size.x/2-130,size.y/2-16},30);
-            else if (!playing && setup) {
-                label(window,font,"Новая игра",{size.x/2-100,32},36);
+            else if (menuPage == MenuPage::lan) {
+                label(window,font,"Мультиплеер LAN",{size.x/2-174,32},32);
+                const auto button = [&](int row,const std::string& value,bool active=false) {
+                    const auto rect=lanBrowserBox(row);
+                    menuButton(rect.position,rect.size,true,active?sf::Color{51,70,86}:sf::Color{27,41,53},{75,98,116});
+                    fittedBattleLabel(window,cardFont,value,rect.position+sf::Vector2f{12,rect.size.y/2},17,rect.size.x-24);
+                };
+                const auto field = [&](int index,int row,std::string placeholder) {
+                    const auto& input=index==0?lanNick:lanAddress;
+                    const auto rect=lanBrowserBox(row);
+                    button(row,input.value.isEmpty() && lanField!=index?placeholder:"",lanField==index);
+                    const auto text=lanFieldText(index);
+                    if(lanField==index && input.first()!=input.last()) {
+                        const float x=text.findCharacterPos(input.first()).x, end=text.findCharacterPos(input.last()).x;
+                        box(window,{x,rect.position.y+7},{end-x,24},{72,112,150});
+                    }
+                    window.draw(text);
+                    if(lanField==index) box(window,{text.findCharacterPos(input.caret).x,rect.position.y+8},{1,22},{231,239,247});
+                };
+                label(window,font,"Никнейм",lanBrowserBox(-2).position-sf::Vector2f{0,24},17);
+                field(0,-2,"Никнейм");
+                button(-3,"Создать лобби");
+                field(1,-1,"IPv4:порт");
+                button(-4,lan.busy() ? "Подключение…" : "Присоединиться по IP");
+                button(-5,"Назад");
+                label(window,font,"Лобби в локальной сети",{size.x/2-275,287},21);
+                const auto rows=lanRows();
+                if (rows.empty()) label(window,font,"Поиск лобби…",{size.x/2-275,333},17);
+                lanListScroll = std::clamp(lanListScroll,0,std::max(0,int(rows.size())-lanBrowserRows()));
+                for (int row=0;row<lanBrowserRows() && row+lanListScroll<int(rows.size());++row) {
+                    const auto& entry=rows[row+lanListScroll];
+                    const bool reconnect=lastLanResume && entry.id==lastLanResume->id;
+                    auto caption=entry.host+"   "+entry.address.text();
+                    if(entry.capacity) caption+="   "+std::to_string(entry.players)+"/"+std::to_string(entry.capacity);
+                    if(entry.started) caption+="   Идёт игра";
+                    if(reconnect) caption+="   Переподключиться";
+                    button(row,caption,reconnect);
+                }
+                if (!lan.status.empty()) label(window,font,lan.status,{size.x/2-275,size.y-105},17);
+            } else if (!playing && setup) {
+                const bool networkLobby = lan.isHost() || lan.isClient();
+                label(window,font,networkLobby ? (lanLoadedLobby() ? "Лобби сохранения" : "Лобби LAN") : "Новая игра",{size.x/2-120,32},36);
+                if (networkLobby && lan.address())
+                    label(window,font,lan.address()->text(),{size.x-235,44},19);
                 const auto b = lobbyBounds();
-                const std::array<std::string,3> captions{"Общая сложность","Количество ботов","Размер карты"};
+                const std::array<std::string,3> captions{"Общая сложность",networkLobby?"Количество мест":"Количество ботов","Размер карты"};
                 const std::array chosen{difficulty,countries-1,sizeChoice};
-                const auto field = [&](sf::FloatRect rect,const std::string& value,bool active = false) {
-                    box(window,rect.position,rect.size,active ? sf::Color{51,70,86} : sf::Color{27,41,53},{75,98,116});
+                const auto field = [&](sf::FloatRect rect,const std::string& value,bool active=false,bool clickable=false) {
+                    menuButton(rect.position,rect.size,clickable && confirmation==Confirmation::none,
+                        active?sf::Color{51,70,86}:sf::Color{27,41,53},{75,98,116});
                     fittedBattleLabel(window,cardFont,value,rect.position+sf::Vector2f{8,rect.size.y/2},
                         15,rect.size.x-16);
                 };
                 for (int field=0;field<3;++field) {
                     const auto rect = setupField(field);
                     label(window,font,captions[field],rect.position-sf::Vector2f{0,23},16);
-                    box(window,rect.position,rect.size,{30,39,50},{92,112,136});
-                    label(window,font,option(field,chosen[field]),rect.position+sf::Vector2f{8,7},16);
+                    menuButton(rect.position,rect.size,confirmation==Confirmation::none &&
+                        !lan.isClient() && !lanLoadedLobby() && (!lan.isHost() || field!=1) && dropdown<0);
+                    const auto setting=field==1 && networkLobby ? std::to_string(countries) :
+                        field==2 && lanLoadedLobby() ? std::to_string(lobbyMapSize())+" × "+std::to_string(lobbyMapSize()) : option(field,chosen[field]);
+                    label(window,font,setting,rect.position+sf::Vector2f{8,7},16);
+                    if (lan.isClient() || lanLoadedLobby() || (lan.isHost() && field==1)) continue;
                     sf::CircleShape arrow(5.f,3);
                     arrow.setOrigin({5,5});
                     arrow.setRotation(sf::degrees(180));
@@ -20453,15 +21533,24 @@ int main(int argc, char** argv) try {
                     arrow.setFillColor({171,196,215});
                     window.draw(arrow);
                 }
-                field(lobbyButton(true),"Начать игру",true);
-                field(lobbyButton(false),"Назад");
+                field(lobbyButton(true),lan.isClient() ? (lan.canReconnect()?"Переподключиться":
+                    lan.lobby.started?"Синхронизация мира":"Ожидание хоста") : "Начать игру",
+                    false,!lan.isClient()||lan.canReconnect());
+                field(lobbyButton(false),"Назад",false,true);
+                if (lan.isHost()) {
+                    field(lobbyLanButton(0),"Загрузить игру",false,true);
+                    if (lobbySelected>=0 && !lan.lobby.players[lobbySelected].empty()) {
+                        if(lobbySelected != lan.country()) field(lobbyLanButton(1),"Заменить ботом",false,true);
+                        field(lobbyLanButton(2),lanAssignment>=0?"Выберите страну":"Пересадить игрока",lanAssignment>=0,true);
+                    }
+                }
                 const auto utf8 = [](const sf::String& value) {
                     const auto bytes = value.toUtf8();
                     return std::string(bytes.begin(),bytes.end());
                 };
                 label(window,font,"Сид",setupField(3).position-sf::Vector2f{0,23},16);
                 field(setupField(3),lobbyEdit==3?utf8(lobbyText)+"|":lobbySeedText.empty()?"Случайный":lobbySeedText,lobbyEdit==3);
-                if (const int team = lobbySelected >= 0 ? lobbyTeams[lobbySelected] : 0; team > 0) {
+                if (const int team = lobbySelected >= 0 ? lobbyTeams[lobbySelected] : 0; team > 0 && !lanLoadedLobby()) {
                     label(window,font,"Название союза",lobbyTeamField().position-sf::Vector2f{0,25},16);
                     field(lobbyTeamField(),lobbyEdit == 2 ? utf8(lobbyText)+"|" :
                         lobbyNames[team-1][2].empty() ? "Союз "+std::to_string(team) : lobbyNames[team-1][2],lobbyEdit == 2);
@@ -20477,13 +21566,13 @@ int main(int argc, char** argv) try {
                         land.append({point+offset*(sample+.25f),{63,94,76}});
                 }
                 window.draw(land);
-                constexpr std::array headings{"Страна","Правитель","Сложность","Союз"};
+                const std::array headings{"Страна","Правитель",networkLobby?"Управление":"Сложность","Союз"};
                 for (int col = 0; col < 4; ++col) {
-                    auto header = lobbyRow(0,col);
+                    auto header = lobbyRow(lobbyScroll,col);
                     header.position.y -= header.size.y;
                     field(header,headings[col]);
                 }
-                for (int slot = 0; slot < int(spawnTiles.size()); ++slot) {
+                for (int slot = 0; !lanLoadedLobby() && slot < int(spawnTiles.size()); ++slot) {
                     if (std::find(lobbySlots.begin(),lobbySlots.begin()+countries,slot) != lobbySlots.begin()+countries) continue;
                     const auto point = spawnPoint(slot);
                     sf::CircleShape marker(8.f);
@@ -20497,33 +21586,42 @@ int main(int argc, char** argv) try {
                 }
                 for (int i = 0; i < countries; ++i) {
                     if (lobbySlots[i] >= int(spawnTiles.size())) continue;
-                    const auto marker = spawnPoint(lobbySlots[i]);
-                    if (const int team = lobbyTeams[i]; team > 0) {
-                        sf::CircleShape ring(12.f);
-                        ring.setOrigin({12,12});
-                        ring.setPosition(marker);
-                        ring.setFillColor(sf::Color::Transparent);
-                        ring.setOutlineColor(countrySlotColors[team-1]);
-                        ring.setOutlineThickness(2.f);
-                        window.draw(ring);
+                    if (spawnTiles[lobbySlots[i]]>=0) {
+                        const auto marker = spawnPoint(lobbySlots[i]);
+                        if (const int team = lobbyTeams[i]; team > 0) {
+                            sf::CircleShape ring(12.f);
+                            ring.setOrigin({12,12});
+                            ring.setPosition(marker);
+                            ring.setFillColor(sf::Color::Transparent);
+                            ring.setOutlineColor(countryColor(team-1));
+                            ring.setOutlineThickness(2.f);
+                            window.draw(ring);
+                        }
+                        sf::CircleShape dot(10);
+                        dot.setOrigin({10,10});
+                        dot.setPosition(marker);
+                        dot.setFillColor(countryColor(i));
+                        dot.setOutlineColor(sf::Color::White);
+                        dot.setOutlineThickness(i == lobbySelected ? 2.f : 0.f);
+                        window.draw(dot);
+                        battleLabel(window,cardFont,std::to_string(i+1),marker,11,sf::Color::Black,.5f);
                     }
-                    sf::CircleShape dot(10);
-                    dot.setOrigin({10,10});
-                    dot.setPosition(marker);
-                    dot.setFillColor(sf::Color(countrySlotColors[i]));
-                    dot.setOutlineColor(sf::Color::White);
-                    dot.setOutlineThickness(i == lobbySelected ? 2.f : 0.f);
-                    window.draw(dot);
-                    battleLabel(window,cardFont,std::to_string(i+1),marker,11,sf::Color::Black,.5f);
+                    if (networkLobby && (i<lobbyScroll || i>=lobbyScroll+lobbyVisibleRows())) continue;
                     for (int col = 0; col < 4; ++col) {
                         std::string value;
                         if (col < 2) {
                             const auto& name = lobbyNames[i][col];
                             value = i == lobbySelected && lobbyEdit == col ? utf8(lobbyText)+"|" :
                                 !name.empty() ? name : std::string(col == 0 ? std::get<0>(identities)[i] : std::get<1>(identities)[i]);
+                            if (networkLobby && !lan.lobby.players[i].empty()) value = lan.lobby.players[i];
                             if (col == 0) value = std::to_string(i+1)+". "+value;
-                        } else if (col == 2) value = i == 0 ? "Игрок" : lobbyLevels[i] < 0 ?
-                            "Общая: "+difficulties[difficulty] : difficulties[lobbyLevels[i]];
+                        } else if (col == 2) {
+                            if (networkLobby && lanLoadedLobby() && lan.lobby.capitals[i]<0) value="Выбыла";
+                            else if (networkLobby && !lan.lobby.players[i].empty())
+                                value = !lan.lobby.connected[i]?"Отключился":i==lan.country()?"Вы":"Игрок";
+                            else if (!networkLobby && i==0) value="Игрок";
+                            else value = (networkLobby ? "Бот · " : "") + difficulties[lobbyLevels[i]<0?difficulty:lobbyLevels[i]];
+                        }
                         else value = lobbyTeams[i] == 0 ? "Без союза" :
                             lobbyNames[lobbyTeams[i]-1][2].empty() ? "Союз "+std::to_string(lobbyTeams[i]) : lobbyNames[lobbyTeams[i]-1][2];
                         field(lobbyRow(i,col),value,i == lobbySelected);
@@ -20533,16 +21631,20 @@ int main(int argc, char** argv) try {
                     auto rect = setupField(dropdown);
                     rect.position.y = optionTop(dropdown)+25*i;
                     rect.size.y = 25;
-                    field(rect,option(dropdown,i),i == chosen[dropdown]);
+                    field(rect,option(dropdown,i),i == chosen[dropdown],true);
                 }
                 if (!errorMessage.empty()) label(window,font,errorMessage,{80,size.y-60});
+                else if (networkLobby && !lan.status.empty()) label(window,font,lan.status,{24,size.y-46},17);
             } else if (menuPage == MenuPage::saves) {
                 saveBrowser.draw(window,font,errorMessage);
             } else if (menuPage == MenuPage::settings) {
                 const float x = size.x/2-230, y = size.y/2;
-                label(window,font,"Настройки",{x,32},36);
-                if(graphicsSettings){
-                    const auto row=[&](std::string caption,float top){box(window,{x,top},{460,40},{30,39,50},{92,112,136});label(window,font,caption,{x+12,top+9},18);};
+                if(!controlScreen.open)label(window,font,"Настройки",{x,32},36);
+                if(controlScreen.open) {
+                    controlScreen.draw(window,font,[&](const std::string& text,sf::Vector2f pos,unsigned n){label(window,font,text,pos,n);},
+                        [&](sf::Vector2f pos,sf::Vector2f extent){box(window,pos,extent,{30,39,50},{92,112,136});},menuButton);
+                }else if(graphicsSettings){
+                    const auto row=[&](std::string caption,float top){menuButton({x,top},{460,40});label(window,font,caption,{x+12,top+9},18);};
                     row("Лимит кадров: "+std::to_string(settings.frameLimit)+" кадр/с",y-240);
                     row(settings.visualLighting?"Освещение: Вкл":"Освещение: Выкл",y-180);
                     label(window,font,"Положение солнца: "+std::to_string(int(settings.sunAngle*180/std::numbers::pi))+"°",{x,y-133},16);
@@ -20550,13 +21652,18 @@ int main(int argc, char** argv) try {
                     box(window,{x,y-98},{460*settings.sunAngle/float(2*std::numbers::pi),6},{109,155,210});
                     row(settings.movingSun?"Движение солнца: Вкл":"Движение солнца: Выкл",y-60);
                     row(settings.visualWind?"Ветер: Вкл":"Ветер: Выкл",y);
+                    const std::string detailCaption=settings.detailZoom<=0?"Детальная карта: всегда":settings.detailZoom>2.5f?"Детальная карта: выключена":"Детальная карта от ×"+std::to_string(int(std::round(settings.detailZoom*100)) / 100.).substr(0,4);
+                    label(window,font,detailCaption,{x,y+48},16);
+                    box(window,{x,y+82},{460,6},{55,66,78});
+                    box(window,{x,y+82},{460*settings.detailZoom/2.55f,6},{109,155,210});
+                    sf::CircleShape detailKnob(8);detailKnob.setPosition({x+460*settings.detailZoom/2.55f-8,y+77});detailKnob.setFillColor({230,238,248});window.draw(detailKnob);
                     const std::array gpuChoices{"Системный выбор","Встроенная / энергосбережение","Дискретная / высокая производительность"};
-                    row("GPU: "+std::string(gpuChoices[pendingGpuPreference]),y+60);
-                    label(window,font,"Сейчас: "+visualSurface.gpuName(),{x,y+112},13);
-                    if(!gpuPreferenceStatus.empty())label(window,font,gpuPreferenceStatus,{x,y+142},15);
-                    else if(settings.gpuPreference!=launchGpuPreference)label(window,font,"Для смены GPU перезапустите игру",{x,y+142},15);
-                    box(window,{x,y+180},{220,44},{30,39,50},{92,112,136});box(window,{x+240,y+180},{220,44},{30,39,50},{92,112,136});
-                    label(window,font,"Применить",{x+12,y+190},18);label(window,font,"Назад",{x+252,y+190},18);
+                    row("GPU: "+std::string(gpuChoices[pendingGpuPreference]),y+120);
+                    label(window,font,"Сейчас: "+visualSurface.gpuName(),{x,y+172},13);
+                    if(!gpuPreferenceStatus.empty())label(window,font,gpuPreferenceStatus,{x,y+202},15);
+                    else if(settings.gpuPreference!=launchGpuPreference)label(window,font,"Для смены GPU перезапустите игру",{x,y+202},15);
+                    menuButton({x,y+240},{220,44});menuButton({x+240,y+240},{220,44});
+                    label(window,font,"Применить",{x+12,y+250},18);label(window,font,"Назад",{x+252,y+250},18);
                 }else{
                 const auto slider = [&](std::string caption,float row,float value) {
                     label(window,font,caption,{x,row-42},16);
@@ -20570,20 +21677,25 @@ int main(int argc, char** argv) try {
                 };
                 slider("Громкость звука",y-74,soundVolume);
                 slider("Громкость музыки",y-4,musicVolume);
-                box(window,{x,y+38},{220,42},{30,39,50},{92,112,136});
-                box(window,{x+240,y+38},{220,42},{30,39,50},{92,112,136});
+                menuButton({x,y-172},{460,40},!resolutionOpen);
+                label(window,font,"‹",{x+13,y-164},19);
+                label(window,font,"Автосохранение · "+std::string(hoi5::save::autosaveLabels[pendingAutosave]),{x+49,y-162},17);
+                label(window,font,"›",{x+432,y-164},19);
+                menuButton({x,y+38},{220,42},!resolutionOpen);
+                menuButton({x+240,y+38},{220,42},!resolutionOpen);
                 label(window,font,pendingFullscreen ? "Полный экран: Вкл" : "Полный экран: Выкл",{x+12,y+47},18);
                 const auto mode = resolutions[pendingResolution];
                 label(window,font,"Разрешение",{x+240,y+16},16);
                 label(window,font,std::to_string(mode.x)+"x"+std::to_string(mode.y),{x+252,y+47},18);
-                box(window,{x,y+111},{220,44},{30,39,50},{92,112,136});
-                box(window,{x+240,y+111},{220,44},{30,39,50},{92,112,136});
-                label(window,font,"Применить",{x+12,y+121},18);
-                label(window,font,"Назад",{x+252,y+121},18);
-                box(window,{x,y+175},{460,42},{30,39,50},{92,112,136});label(window,font,"Графика и видеокарта",{x+12,y+185},18);
+                menuButton({x,y+231},{220,44},!resolutionOpen);
+                menuButton({x+240,y+231},{220,44},!resolutionOpen);
+                label(window,font,"Применить",{x+12,y+241},18);
+                label(window,font,"Назад",{x+252,y+241},18);
+                menuButton({x,y+111},{460,42},!resolutionOpen);label(window,font,"Графика и видеокарта",{x+12,y+121},18);
+                menuButton({x,y+165},{460,42},!resolutionOpen);label(window,font,"Настройки управления",{x+12,y+175},18);
                 if (resolutionOpen) for (int i = 0; i < int(resolutions.size()); ++i) {
                     const float row = y+80+25*i;
-                    box(window,{x+240,row},{220,25},{30,39,50},{92,112,136});
+                    menuButton({x+240,row},{220,25});
                     label(window,font,std::to_string(resolutions[i].x)+"x"+std::to_string(resolutions[i].y),{x+252,row+3},16);
                 }
                 }
@@ -20595,17 +21707,17 @@ int main(int argc, char** argv) try {
                 label(window,font,"ЛКМ — выбрать дивизию, ПКМ — приказ",{x,y-24},18);
                 label(window,font,"Пробел — пауза, 1–5 — скорость, Esc — меню",{x,y+9},18);
                 label(window,font,"F5 — отладка ИИ и достижений (одиночная игра)",{x,y+42},18);
-                box(window,{size.x/2-150,y+100},{300,42},{30,39,50},{92,112,136});
+                menuButton({size.x/2-150,y+100},{300,42});
                 label(window,font,"Назад",{size.x/2-132,y+109},18);            } else {
                 label(window,font,"HOI 5",{size.x/2-48,32},36);
                 const std::array<std::string,7> buttons{"Новая игра", "Продолжить игру",
                     "Загрузить игру", "Мультиплеер", "Настройки", "Помощь", "Выход из игры"};
                 for (std::size_t i=0;i<buttons.size();++i) {
                     const float y=size.y/2-218+64*i;
-                    box(window,{size.x/2-188,y},{376,52},{30,39,50},{92,112,136});
+                    menuButton({size.x/2-188,y},{376,52},i!=1 || resumable);
                     const auto value = sf::String::fromUtf8(buttons[i].begin(),buttons[i].end());
                     sf::Text text(font,value,20);
-                    if (i==3 || (i==1 && !resumable)) text.setFillColor({152,164,180});
+                    if (i==1 && !resumable) text.setFillColor({152,164,180});
                     const auto bounds=text.getLocalBounds();
                     text.setPosition({std::round(size.x/2-bounds.size.x/2-bounds.position.x),
                                       std::round(y+26-bounds.size.y/2-bounds.position.y)});
@@ -20626,6 +21738,12 @@ int main(int argc, char** argv) try {
             const bool canCreate = std::ranges::any_of(selectedDivisions,[&](int index) {
                 return world.divisions[index].armyId == 0;
             });
+            if(armyHotkeySeed!=world.campaignSeed){armyHotkeySlots.clear();armyHotkeySeed=world.campaignSeed;}
+            auto& currentArmySlots=armyHotkeySlots[player];
+            for(auto& id:currentArmySlots)if(id && std::ranges::none_of(world.armies,[&](const auto& a){return a.owner==player&&a.id==id;}))id=0;
+            for(const auto& a:world.armies)if(a.owner==player && std::ranges::find(currentArmySlots,a.id)==currentArmySlots.end()) {
+                auto free=std::ranges::find(currentArmySlots,0);if(free!=currentArmySlots.end())*free=a.id;
+            }
             if (!armies.empty() || canCreate) {
                 const auto active = std::ranges::find(armies,activeArmy,[](const auto* army) { return army->id; });
                 if (active == armies.end()) activeArmy = -1;
@@ -20665,7 +21783,8 @@ int main(int argc, char** argv) try {
                         using Key = sf::Keyboard::Key;
                         const bool shift = sf::Keyboard::isKeyPressed(Key::LShift) || sf::Keyboard::isKeyPressed(Key::RShift);
                         if (!shift) {
-                            world.addDivisionsToArmy(player,id,selectedDivisions);
+                            if(lan.isClient())sendLan({LanOrder::addToArmy,id,0,{selectedDivisions.begin(),selectedDivisions.end()}});
+                            else world.addDivisionsToArmy(player,id,selectedDivisions);
                             selectedDivisions.clear();
                         }
                         const auto members = world.armyMembers(player,id);
@@ -20695,6 +21814,7 @@ int main(int argc, char** argv) try {
                     frame.setOutlineColor(highlighted ? sf::Color{148,138,82} : sf::Color{70,88,104});
                     frame.setOutlineThickness(highlighted ? -2.f : -1.f);
                     window.draw(frame);
+                    if(!add){auto slot=std::ranges::find(currentArmySlots,id);if(slot!=currentArmySlots.end())battleLabel(window,cardFont,std::to_string(1+int(slot-currentArmySlots.begin())),{x+48.f,y+23.f},12,{255,235,130},.5f);}
                     box(window,{x+3.f,y+3.f},{50,13},{18,24,27,235});
                     constexpr std::array status{sf::Color{122,54,58},sf::Color{56,116,68},sf::Color{78,110,70}};
                     for (int j = 0; j < int(status.size()); ++j) box(window,{x+7.f+16*j,y+6.f},{12,8},status[j],{24,31,34});
@@ -20726,6 +21846,7 @@ int main(int argc, char** argv) try {
                     }
                     box(window,{x+5.f,y+54.f},{46,15},{12,17,19,235});
                     if (add) armyCommandHits.push_back({{{x,y},{56,72}},[&] {
+                        if(lan.isClient()) {sendLan({LanOrder::createArmy,0,0,{selectedDivisions.begin(),selectedDivisions.end()}});return;}
                         const int id = world.createArmy(player,selectedDivisions);
                         if (!id) return;
                         const auto members = world.armyMembers(player,id);
@@ -20757,10 +21878,12 @@ int main(int argc, char** argv) try {
                             divisionDragStart.reset();
                         },frontMode == modes[i] ? sf::Color{76,105,76} : sf::Color{38,48,58,230});
                     button(army->executing ? "II" : ">",{{left+185,controlY},{28,24}},[&] {
-                        world.toggleArmyFront(player,activeArmy);
+                        if(lan.isClient())sendLan({LanOrder::toggleFront,activeArmy});
+                        else world.toggleArmyFront(player,activeArmy);
                     });
                     button("×",{{left+218,controlY},{28,24}},[&] {
-                        world.clearArmyFront(player,activeArmy);
+                        if(lan.isClient())sendLan({LanOrder::clearFront,activeArmy});
+                        else world.clearArmyFront(player,activeArmy);
                         cancelFrontDrawing();
                     });
                     constexpr std::array frontHelp{
@@ -20845,7 +21968,8 @@ int main(int argc, char** argv) try {
                                 std::to_string(int(std::nearbyint(org/group.rows.size())))+"%",
                                 {left+14.f,y+63.f},14,{170,184,200});
                             button("–",{{left+320,y+36},{26,26}},[&] {
-                                world.detachDivisionsFromArmy(player,selectedDivisions);
+                                if(lan.isClient())sendLan({LanOrder::detachFromArmy,0,0,{selectedDivisions.begin(),selectedDivisions.end()}});
+                                else world.detachDivisionsFromArmy(player,selectedDivisions);
                                 activeArmy = -1;
                                 divisionListScroll = 0;
                                 armyCommandHits.clear();
@@ -21062,7 +22186,8 @@ int main(int argc, char** argv) try {
                 titleRow("Капитуляция страны "+std::string(world.countryNames[foreignTarget]));
                 if (world.canCapitulate(foreignTarget,player)) {
                     const auto resolveSurrender = [&](bool puppet) {
-                        if (!world.capitulate(foreignTarget,player,puppet)) return;
+                        if (!(lan.isClient() ? sendLan({LanOrder::capitulate,foreignTarget,puppet}) :
+                              world.capitulate(foreignTarget,player,puppet))) return;
                         world.pendingSurrender.reset();
                         for (auto& profile : world.profiles) profile.population = 0;
                         for (const auto& tile : world.tiles)
@@ -21390,10 +22515,12 @@ int main(int argc, char** argv) try {
                     button("Подтвердить решение",{{28,y+4},{dialog.x-56,28}},[&,amount] {
                         const double sum = hasDecisionAmount() ? double(amountValue()) :
                             countryDecision->action == Action::offerExpedition ? expeditionArmyChoice : amount;
-                        countryDecisionError = world.performForeignAction(player,foreignTarget,*countryDecision,sum);
+                        countryDecisionError = lan.isClient() ?
+                            (sendLan({LanOrder::foreignAction,foreignTarget,int(countryDecision->action),{},"",sum})?"":lan.status) :
+                            world.performForeignAction(player,foreignTarget,*countryDecision,sum);
                         if (!countryDecisionError.empty()) return;
                         countryDecision = nullptr;
-                        foreignMessage = "Решение принято";
+                        foreignMessage = lan.isClient()?"Решение отправлено":"Решение принято";
                         tradeForecast.reset();
                         resourceForecast.reset();
                         {
@@ -21430,7 +22557,7 @@ int main(int argc, char** argv) try {
                     const auto border = disabled ? sf::Color(88,94,102,alpha) : active ? sf::Color(120,210,255,alpha)
                         : hovered ? sf::Color(150,178,210,alpha) : sf::Color(92,112,136,alpha);
                     box(window,rect.position,rect.size,fill,border);
-                    battleLabel(window,font,filter ? "ПВО" : mapLayerLabels[i],rect.position+sf::Vector2f{14,17},13,
+                    battleLabel(window,font,filter ? "ПВО / страт. установки" : mapLayerLabels[i],rect.position+sf::Vector2f{14,17},13,
                         disabled ? sf::Color(128,136,145,alpha) : sf::Color(232,238,245,alpha));
                 }
             }
@@ -21800,10 +22927,65 @@ int main(int argc, char** argv) try {
             }
             if(!errorMessage.empty()||startupClock.getElapsedTime().asSeconds()>120)throw std::runtime_error(errorMessage.empty()?"Seed smoke timed out":errorMessage);
         }
-        if(visualSmoke){
+        if(visualSmoke && visualScenario=="hotkeys") {
+            using S=sf::Keyboard::Scancode;
+            const auto press=[&](S scan,int mods=0){sf::Event::KeyPressed k{};k.scancode=scan;k.code=sf::Keyboard::localize(scan);k.control=mods&1;k.shift=mods&2;k.alt=mods&4;countrySmokeClick=k;};
+            const auto require=[&](bool value,const char* message){if(!value)throw std::runtime_error(std::string("Hotkey integration: ")+message);};
+            simulation.setPaused(true);
+            switch(hotkeySmokeStage++) {
+                case 0:press(S::Q);break;
+                case 1:require(tradePanel,"trade");press(S::E);break;
+                case 2:require(economicPanel==2&&!tradePanel,"resources");press(S::R);break;
+                case 3:require(economicPanel==4,"research");press(S::T);break;
+                case 4:require(economicPanel==3,"production");press(S::V);break;
+                case 5:require(militaryPanel&&!economicPanel,"army panel");press(S::Escape);break;
+                case 6:
+                    require(!militaryPanel&&!pauseMenu,"escape panel");
+                    for(int i=0;i<int(world.divisions.size());++i)if(world.selectableDivision(player,i)){selectedDivisions={i};break;}
+                    require(!selectedDivisions.empty(),"fixture division");syncArmySelection();press(S::G,1);break;
+                case 7:require(activeArmy>0,"create army");press(S::F);break;
+                case 8:require(frontMode==FrontMode::automatic,"front");press(S::Escape);break;
+                case 9:require(frontMode==FrontMode::none,"cancel drawing");simulation.setSpeed(3);press(S::Num1,1);break;
+                case 10:require(!selectedDivisions.empty()&&simulation.speed==3,"army selection versus speed");press(S::H);break;
+                case 11:require(frontMode==FrontMode::defense,"defense");press(S::Escape);break;
+                case 12:
+                    hotkeySmokeWing=world.air.createWing(world.tiles,player,0,1);require(hotkeySmokeWing>=0,"fixture air wing");
+                    selectedWings={hotkeySmokeWing};selectedWing=hotkeySmokeWing;selectedDivisions.clear();selected=-1;aircraftPanel=true;
+                    press(S::G);break;
+                case 13:
+                    require(wingRebaseMode&&!rebaseHighlights.empty(),"base highlights");
+                    {sf::Texture t(window.getSize());t.update(window);require(t.copyToImage().saveToFile(std::filesystem::path(argv[2]).parent_path()/"hotkeys-bases.png"),"base screenshot");}
+                    press(S::Escape);break;
+                case 14:require(!wingRebaseMode&&!pauseMenu,"cancel base");for(int m=0;m<5;++m)if(auto* v=wingMission(world.air.wings[selectedWing],m))*v=false;press(S::Num2,2);break;
+                case 15:require(wingMission(world.air.wings[selectedWing],1) && *wingMission(world.air.wings[selectedWing],1),"mission toggle");press(S::N);break;
+                case 16:require(targetingWing==selectedWing,"targets");press(S::Escape);break;
+                case 17:press(S::H);break;
+                case 18:require(missionMenuWing==selectedWing,"missions menu");press(S::Escape);break;
+                case 19:press(S::H,2);break;
+                case 20:require(riskMenuWing==selectedWing,"risk");press(S::Escape);break;
+                case 21:press(S::F);break;
+                case 22:require(wingAreaMode,"air area");press(S::Escape);break;
+                case 23:press(S::Backspace);break;
+                case 24:
+                    require(wingMission(world.air.wings[selectedWing],1) && !*wingMission(world.air.wings[selectedWing],1),"stop missions");
+                    economicPanel=3;vehicleUi.open=vehicleUi.editing=vehicleUi.nameFocus=true;press(S::Q);break;
+                case 25:
+                    require(economicPanel==3&&!tradePanel&&vehicleUi.open,"text entry must own hotkeys");
+                    vehicleUi.open=vehicleUi.nameFocus=false;pauseMenu=true;menuPage=MenuPage::settings;break;
+                case 26:
+                    {sf::Texture t(window.getSize());t.update(window);require(t.copyToImage().saveToFile(std::filesystem::path(argv[2]).parent_path()/"hotkeys-settings.png"),"settings screenshot");}
+                    countrySmokeClick=sf::Event::MouseButtonPressed{sf::Mouse::Button::Left,{int(window.getSize().x)/2,int(window.getSize().y)/2+185}};break;
+                case 27:require(controlScreen.open,"open controls from settings");press(S::Escape);break;
+                case 28:require(!controlScreen.open&&menuPage==MenuPage::settings,"cancel controls returns to settings");controlScreen.begin(controls);break;
+                default:
+                    {sf::Texture t(window.getSize());t.update(window);require(t.copyToImage().saveToFile(argv[2]),"controls screenshot");}
+                    std::cout<<"Hotkeys integration passed: panels, armies, front orders, aircraft commands, base highlights, controls navigation\n";return 0;
+            }
+        }
+        if(visualSmoke && visualScenario!="hotkeys"){
             const double elapsed=std::chrono::duration<double>(DebugClock::now()-renderBenchmarkStart).count();
             if(visualSurfaceReady){if(visualStableSince<0)visualStableSince=elapsed;}else visualStableSince=-1;
-            if((visualSurfaceReady||visualScenario=="settings")&&elapsed>=2&&(!visualZoomScenario||elapsed-visualStableSince>=1)&&(!visualCacheZoom||visualCameraStage!=1||elapsed-visualCameraStarted>=1)){
+            if((visualSurfaceReady||visualScenario=="settings"||visualScenario=="controls"||visualScenario=="settings-main"||visualScenario=="air-layer")&&elapsed>=2&&(!visualZoomScenario||elapsed-visualStableSince>=1)&&(!visualCacheZoom||visualCameraStage!=1||elapsed-visualCameraStarted>=1)){
                 if(visualPanScenario&&visualCameraStage<2){
                     sf::Texture capture(window.getSize());capture.update(window);
                     const auto path=std::filesystem::path(argv[2]);if(!capture.copyToImage().saveToFile(path.parent_path()/(path.stem().string()+(visualCameraStage==0?"-start.png":"-moved.png"))))throw std::runtime_error("Could not capture camera transition");
@@ -21830,12 +23012,44 @@ int main(int argc, char** argv) try {
             }
             if(elapsed>120)throw std::runtime_error("Visual surface preparation timed out");
         }
+        if(confirmation!=Confirmation::none) {
+            window.setView(gui);
+            box(window,{0,0},size,{0,0,0,175});
+            const sf::Vector2f origin{size.x/2-270,size.y/2-105};
+            box(window,origin,{540,190},{24,33,44},{110,133,156});
+            const auto title=confirmation==Confirmation::exitGame?"Выйти в главное меню?":
+                confirmation==Confirmation::dissolveLobby?"Расформировать лобби?":"Начать игру?";
+            label(window,font,title,origin+sf::Vector2f{24,23},25);
+            const auto hint=confirmation==Confirmation::exitGame?"Несохранённые данные могут быть утеряны.":
+                confirmation==Confirmation::dissolveLobby?"Участники будут отключены от лобби.":"Начнётся загрузка у всех участников.";
+            label(window,font,hint,origin+sf::Vector2f{24,70},17);
+            for(bool yes:{false,true}) {
+                const auto rect=confirmationButton(yes);
+                const auto position=sf::Vector2f(rect.position);
+                menuButton(position,sf::Vector2f(rect.size));
+                label(window,font,yes?"Да":"Нет",position+sf::Vector2f{16,10},19);
+            }
+        }
         {hoi5::DebugMeasure swapTiming(&debug,"window_present");window.display();}
+        if(lanClientSmoke && playing && simulation.elapsedHours==48 && !autosave.valid() && visualSurface.hasOverview()) {
+            if(player!=1 || !lastAppliedSnapshot || lastAppliedSnapshot->revision<3 || world.tiles.data()!=lanSmokeTiles) return 1;
+            if(world.countryNames[0]!="Хост" || world.rulers[0]!="Хост" ||
+               world.countryNames[player]!="Клиент" || world.rulers[player]!="Клиент") return 1;
+            const auto saves=hoi5::save::list(savesDirectory);
+            if(saves.size()!=1 || saves.front().hours!=48 ||
+                saves.front().path!=hoi5::save::autosavePath(defaultCampaignPath)) return 1;
+            if(argc>2) {
+                sf::Texture capture(window.getSize());capture.update(window);
+                if(!capture.copyToImage().saveToFile(argv[2])) return 1;
+            }
+            std::cout << "LAN client rendered three world revisions, controlled country 2 and replaced its autosave\n";
+            return 0;
+        }
         if(renderBenchmark) {
             const double elapsed=std::chrono::duration<double>(DebugClock::now()-renderBenchmarkStart).count();
             const double frameMs=std::chrono::duration<double,std::milli>(DebugClock::now()-updateStart).count();
             if(elapsed>=2.)renderBenchmarkFrames<<elapsed<<','<<frameMs<<','<<simulation.elapsedHours<<','<<simulation.speed<<','<<simulation.paused<<','<<world.profiles.size()<<','<<world.divisions.size()<<','
-                <<debug.average({"",{"draw_total"}})<<','<<debug.average({"",{"server_steps"}})<<'\n';
+                <<debug.average({"",{"draw_total"}})<<','<<debug.average({"",{"server_steps"}})<<','<<zoom<<','<<window.getSize().x<<','<<window.getSize().y<<'\n';
             if(elapsed>=renderBenchmarkDuration) {
                 sf::Texture capture(window.getSize());capture.update(window);
                 if(!capture.copyToImage().saveToFile(std::filesystem::path(argv[3])/"frame.png"))throw std::runtime_error("Could not capture benchmark window");
@@ -22214,11 +23428,13 @@ int main(int argc, char** argv) try {
                     break;
                 default: return countryDetail == CountryDetail::war && foreignTarget == 2 ? 0 : 1;
             }
-        } else if (smoke && !researchSmoke && !protestSmoke && !strategicSmoke && playing && (!productionSmoke || productionSmokeFrame > 19)) window.close();
+        } else if (smoke && !lanClientSmoke && !researchSmoke && !protestSmoke && !strategicSmoke && playing && (!productionSmoke || productionSmokeFrame > 19)) window.close();
         if (generationSmoke && (!errorMessage.empty() || startupClock.getElapsedTime().asSeconds() > 60))
             throw std::runtime_error(errorMessage.empty() ? "Generation timed out" : errorMessage);
     }
+    return lanClientSmoke ? 1 : 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;
 }
+#endif

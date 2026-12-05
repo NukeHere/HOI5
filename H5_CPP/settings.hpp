@@ -5,9 +5,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <locale>
 #include <regex>
+#include <random>
 #include <sstream>
 
 namespace hoi5 {
@@ -18,8 +20,13 @@ struct Settings {
     int resolution = 1;
     bool visualLighting = true, movingSun = false, visualWind = true;
     float sunAngle = .72f;
+    // 0: always detailed; 2.55: always overview (maximum game zoom is 2.5).
+    float detailZoom = .40f;
     int gpuPreference = 2;
     int frameLimit = 60;
+    std::string controlBindings;
+    std::string lanNickname, lanAddress;
+    int autosaveInterval = 2;
 };
 
 struct SettingsFiles {
@@ -62,6 +69,16 @@ inline Settings loadSettings(const std::filesystem::path& path,int resolutionCou
         double parsed;
         return stream >> parsed && stream.eof() && std::isfinite(parsed) ? parsed : fallback;
     };
+    const auto quotedField = [&](const char* key) {
+        const std::regex expression(std::string("\"")+key+"\"\\s*:\\s*\"((?:[^\\\"\\\\]|\\\\.)*)\"");
+        std::smatch match;
+        std::string value;
+        if (std::regex_search(json,match,expression)) {
+            std::istringstream input(match[0].str().substr(match[0].str().find(':')+1));
+            input >> std::quoted(value);
+        }
+        return value;
+    };
     result.soundVolume = float(100*std::clamp(number("sound_volume",.8),0.,1.));
     result.musicVolume = float(100*std::clamp(number("music_volume",.6),0.,1.));
     result.fullscreen = field("fullscreen") == "true";
@@ -70,21 +87,40 @@ inline Settings loadSettings(const std::filesystem::path& path,int resolutionCou
     result.movingSun = field("moving_sun") == "true";
     result.visualWind = field("visual_wind") != "false";
     result.sunAngle = float(std::clamp(number("sun_angle",.72),0.,6.283185307));
+    result.detailZoom = float(std::clamp(number("detail_zoom",.40),0.,2.55));
     result.gpuPreference = int(std::clamp(number("gpu_preference",2),0.,2.));
     result.frameLimit = int(std::clamp(number("frame_limit",60),30.,240.));
+    result.autosaveInterval = int(std::clamp(number("autosave_interval",2),0.,7.));
+    result.lanNickname=quotedField("lan_nickname");
+    result.lanAddress=quotedField("lan_address");
+    auto controls=field("controls");
+    if(controls.size()>=2 && controls.front()=='"' && controls.back()=='"')result.controlBindings=controls.substr(1,controls.size()-2);
     return result;
 }
 
-inline bool saveSettings(const std::filesystem::path& path,const Settings& settings) {
+template<class Write>
+inline bool writeSettingsFile(const std::filesystem::path& path,Write write) {
     std::error_code error;
     if (path.has_parent_path()) {
         std::filesystem::create_directories(path.parent_path(),error);
         if (error) return false;
     }
     auto temporary = path;
-    temporary += ".tmp";
+    temporary += "."+std::to_string(std::random_device{}())+".tmp";
     std::ofstream output(temporary,std::ios::trunc);
     output.imbue(std::locale::classic());
+    write(output);
+    output.close();
+    if (output) {
+        std::filesystem::rename(temporary,path,error);
+        if (!error) return true;
+    }
+    std::filesystem::remove(temporary,error);
+    return false;
+}
+
+inline bool saveSettings(const std::filesystem::path& path,const Settings& settings) {
+    return writeSettingsFile(path,[&](std::ostream& output) {
     output << "{\n  \"sound_volume\": " << settings.soundVolume/100.
            << ",\n  \"music_volume\": " << settings.musicVolume/100.
            << ",\n  \"fullscreen\": " << std::boolalpha << settings.fullscreen
@@ -93,15 +129,13 @@ inline bool saveSettings(const std::filesystem::path& path,const Settings& setti
            << ",\n  \"moving_sun\": " << settings.movingSun
            << ",\n  \"visual_wind\": " << settings.visualWind
            << ",\n  \"sun_angle\": " << settings.sunAngle
+           << ",\n  \"detail_zoom\": " << settings.detailZoom
            << ",\n  \"gpu_preference\": " << settings.gpuPreference
-           << ",\n  \"frame_limit\": " << settings.frameLimit << "\n}\n";
-    output.close();
-    if (output) {
-        std::filesystem::rename(temporary,path,error);
-        if (!error) return true;
-    }
-    std::filesystem::remove(temporary,error);
-    return false;
+           << ",\n  \"frame_limit\": " << settings.frameLimit << ",\n  \"controls\": \"" << settings.controlBindings
+           << "\",\n  \"lan_nickname\": " << std::quoted(settings.lanNickname)
+           << ",\n  \"lan_address\": " << std::quoted(settings.lanAddress)
+           << ",\n  \"autosave_interval\": " << settings.autosaveInterval << "\n}\n";
+    });
 }
 
 inline bool saveSettings(const SettingsFiles& files,const Settings& settings) {

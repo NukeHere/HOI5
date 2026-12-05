@@ -1,4 +1,5 @@
 #pragma once
+#include "visual/strategic_art.hpp"
 
 // Included after World and the shared SFML drawing helpers.
 class StrategicPanel {
@@ -28,9 +29,11 @@ class StrategicPanel {
     void reset(int owner) {draft={};draft.owner=owner;step=1;selected=-1;scroll=0;sourcePicker=false;message.clear();}
 public:
     bool open{};
+    std::function<bool(const hoi5::StrategicOrder&)> remoteStrike;
+    std::function<bool(int)> remoteCancel;
     void show(int owner){if(knownOwner!=owner){knownOwner=owner;draft={};draft.owner=owner;step=0;selected=-1;scroll=0;sourcePicker=false;message.clear();}open=true;}
     void close(){open=false;}
-    bool picking()const{return open && (step==2 || step==3);}
+    bool picking()const{return open && (step==2 || step==3 || sourcePicker);}
     std::optional<sf::Vector2i> controlPoint(std::string_view caption) const {
         const auto hit=std::ranges::find(hits,caption,&Hit::caption);
         return hit==hits.end()?std::nullopt:std::optional(sf::Vector2i(hit->rect.getCenter()));
@@ -50,11 +53,23 @@ public:
         // The army tabs and global navigation belong to the host, not this body.
         if(embedded && (point.y<82 || (point.y<bounds.position.y && point.x<bounds.position.x+bounds.size.x+12)))return false;
         if(click->button==sf::Mouse::Button::Middle && !bounds.contains(point))return false;
-        if(click->button==sf::Mouse::Button::Right){if(sourcePicker)sourcePicker=false;else if(step>1)--step;else close();return true;}
+        if(click->button==sf::Mouse::Button::Right){if(!bounds.contains(point))return false;if(sourcePicker)sourcePicker=false;else if(step>1)--step;else close();return true;}
         if(click->button!=sf::Mouse::Button::Left)return true;
         if(bounds.contains(point)) {
             auto hit=std::ranges::find_if(hits,[&](const auto& hit){return hit.rect.contains(point);});
             if(hit!=hits.end()){const auto action=hit->action;action();}return true;
+        }
+        if(sourcePicker && draft.platform==hoi5::StrikePlatform::ground) {
+            const auto available=sources(world);int nearest=-1;float distance=28.f;
+            for(int id:available) {
+                const auto* battery=world.missileBattery(id);
+                const auto p=sf::Vector2f(window.mapCoordsToPixel(center(battery->tile%world.size,battery->tile/world.size)+sf::Vector2f{0,42},camera));
+                const float d=std::hypot(point.x-p.x,point.y-p.y);
+                if(d<distance){distance=d;nearest=id;}
+            }
+            if(nearest>=0){draft.source=nearest;draft.origin=-1;draft.targets.clear();sourcePicker=false;message.clear();}
+            else message="Нажмите подсвеченный комплекс своей страны";
+            return true;
         }
         if(!picking() || click->position.y<82)return true;
         const int tile=tileAtWorldPosition(world.size,window.mapPixelToCoords(click->position,camera));if(tile<0)return true;
@@ -112,9 +127,10 @@ public:
             (battery.owner==owner || world.diplomacy.hostile(owner,battery.owner))) {
             marker(battery.tile,battery.owner==owner?blue:sf::Color(243,113,91),radius*.23f);
             if(open && draft.platform==hoi5::StrikePlatform::ground && battery.id==draft.source)marker(battery.tile,gold,radius*.38f);
+            if(open && sourcePicker && draft.platform==hoi5::StrikePlatform::ground && battery.owner==owner)
+                marker(battery.tile,blue,std::max(radius*.5f,18.f*pixel));
             const auto p=center(battery.tile%world.size,battery.tile/world.size);
-            sf::RectangleShape rocket({10,30});rocket.setOrigin({5,15});rocket.setPosition(p);rocket.setRotation(sf::degrees(35));
-            rocket.setFillColor(battery.owner==owner?blue:sf::Color(243,113,91));window.draw(rocket);
+            hoi5::visual::drawMissileLauncher(window,p+sf::Vector2f{0,42},std::max(1.f,pixel*.25f));
         }
         if(open && step>=2 && draft.platform==hoi5::StrikePlatform::air && draft.source>=0 && draft.source<int(world.air.wings.size())) {
             const int type=world.strategicAircraftType(draft);
@@ -144,8 +160,21 @@ public:
         for(const auto& strike:world.strategic.strikes) {
             const bool friendly=strike.order.owner==owner;
             if(friendly && strike.phase==hoi5::StrikePhase::approaching)marker(strike.current,blue,radius*.3f);
-            if(strike.phase==hoi5::StrikePhase::missiles)for(const auto& salvo:strike.projectiles)
-                marker(salvo.current,friendly?gold:sf::Color(247,101,78),radius*.18f);
+            if(strike.phase==hoi5::StrikePhase::missiles){
+                std::map<int,int> drawn;
+                for(const auto& salvo:strike.projectiles){
+                    if(drawn[salvo.target]++>=3)continue;
+                    const auto scatter=hoi5::strategicImpactOffset(strike.id,salvo.visualSeed,salvo.target,world.campaignSeed);
+                    const auto from=center(salvo.origin%world.size,salvo.origin/world.size);
+                    const auto to=center(salvo.target%world.size,salvo.target/world.size)+sf::Vector2f{float(scatter[0]*90/38),float(-scatter[1]*90/38)};
+                    const float t=float(std::clamp(1-salvo.remaining/std::max(.001,salvo.distance),0.,1.));
+                    const bool ballistic=salvo.weapon->type=="ballistic_missile"||salvo.weapon->type=="heavy_strategic_missile";
+                    const float rise=ballistic?std::min(240.f,std::hypot(to.x-from.x,to.y-from.y)*.18f):22.f;
+                    const auto point=from+(to-from)*t+sf::Vector2f{0,-rise*std::sin(std::numbers::pi_v<float>*t)};
+                    const auto direction=(to-from)+sf::Vector2f{0,-rise*std::numbers::pi_v<float>*std::cos(std::numbers::pi_v<float>*t)};
+                    hoi5::visual::drawStrategicRocket(window,point,direction,std::max(1.f,pixel*.30f),world.airVisualSeconds);
+                }
+            }
             if(strike.phase==hoi5::StrikePhase::finished && world.strategic.hours-strike.finished<24.)
                 for(int target:strike.affectedTargets)marker(target,strike.order.nuclear?sf::Color(255,99,48):gold,radius*(strike.order.nuclear?1.8f:.45f));
         }
@@ -227,11 +256,15 @@ public:
             if(strike.order.repeat)text("Авто: следующая попытка через "+std::to_string(std::max(0,int(strike.repeatAt-world.strategic.hours)))+" ч.",blue);
             const int id=strike.id;
             control("К списку",x,y,120,[&]{step=0;});
-            control(strike.phase==hoi5::StrikePhase::missiles?"Отключить авто":"Отменить / остановить авто",x+132,y,w-132,[&,id,owner]{world.cancelStrategicStrike(owner,id);},strike.active()||strike.order.repeat);
+            control(strike.phase==hoi5::StrikePhase::missiles?"Отключить авто":"Отменить / остановить авто",x+132,y,w-132,[&,id,owner] {
+                if(remoteCancel) remoteCancel(id);
+                else world.cancelStrategicStrike(owner,id);
+            },strike.active()||strike.order.repeat);
             return;
         }
         text("1 Платформа  >  2 Рубеж  >  3 Цели  >  4 Подтверждение",muted,12);
         if(sourcePicker) {
+            if(draft.platform==hoi5::StrikePlatform::ground)text("ЛКМ по подсвеченному комплексу на карте; ПКМ/СКМ — камера",blue,12);
             text(draft.platform==hoi5::StrikePlatform::ground?"Выберите ракетный комплекс":"Выберите авиакрыло",blue,17);
             const auto available=sources(world);const int rows=std::max(1,int((bounds.position.y+height-y-100)/43));
             scroll=std::clamp(scroll,0,std::max(0,int(available.size())-rows));
@@ -267,7 +300,11 @@ public:
             control(draft.platform==hoi5::StrikePlatform::ground?"Выбрать комплекс":"Выбрать авиакрыло",x,y,w*.43f,[&]{sourcePicker=true;scroll=0;message.clear();});
             if(draft.platform==hoi5::StrikePlatform::ground) {
                 const int stock=int(hoi5::value(world.stockpiles[owner],"missile_launcher"));
-                control("Новый комплекс · склад: "+std::to_string(stock),x+w*.45f,y,w*.55f,[&,owner]{message=world.deployMissileBattery(owner,world.capitals[owner]);if(message.empty()){draft.source=world.strategic.batteries.back().id;draft.origin=-1;draft.targets.clear();}},stock>0);
+                control("Новый комплекс · склад: "+std::to_string(stock),x+w*.45f,y,w*.55f,[&,owner] {
+                    if(remoteCancel) { if(remoteCancel(-1)) message="Заявка на развёртывание отправлена"; return; }
+                    message=world.deployMissileBattery(owner,world.capitals[owner]);
+                    if(message.empty()){draft.source=world.strategic.batteries.back().id;draft.origin=-1;draft.targets.clear();}
+                },stock>0);
             }
             y+=43;
             control(std::string(draft.nuclear?"[X]":"[ ]")+" Ядерная боевая часть",x,y,w,[&]{draft.nuclear=!draft.nuclear;},draft.weapon!=7,draft.nuclear,8,"На складе: "+std::to_string(int(hoi5::value(world.stockpiles[owner],"nuclear_warhead"))));y+=42;
@@ -315,7 +352,11 @@ public:
             }
             const auto error=world.strategicOrderError(draft);
             if(!error.empty())for(const auto& line:countryTextLines(error,58))text(line,gold,12);
-            control("Подтвердить и начать подготовку",x,y,w,[&]{message=world.createStrategicStrike(draft);if(message.empty()){selected=world.strategic.strikes.back().id;step=5;}},error.empty());y+=43;
+            control("Подтвердить и начать подготовку",x,y,w,[&] {
+                if(remoteStrike) { if(remoteStrike(draft)) {message="Приказ отправлен";step=0;} return; }
+                message=world.createStrategicStrike(draft);
+                if(message.empty()){selected=world.strategic.strikes.back().id;step=5;}
+            },error.empty());y+=43;
         }
         if(!message.empty())for(const auto& line:countryTextLines(message,58))text(line,gold,12);
         control("Назад",x,bounds.position.y+height-43,104,[&]{if(step>1)--step;else step=0;message.clear();});

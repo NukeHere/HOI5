@@ -7,7 +7,7 @@
 #endif
 // Full world snapshots. Snapshots are little-endian IEEE754, with a checksum before deserialization.
 namespace hoi5::save {
-inline constexpr unsigned formatVersion=14;
+inline constexpr unsigned formatVersion=15;
 struct Info {std::filesystem::path path;std::string version,country;unsigned format{},seed{};int hours{};std::uint64_t length{},checksum{};std::string error;};
 inline std::uint64_t hash(std::string_view bytes) {std::uint64_t result=14695981039346656037ull;for(unsigned char c:bytes){result^=c;result*=1099511628211ull;}return result;}
 inline Info header(std::istream& in,const std::filesystem::path& path) {
@@ -15,15 +15,20 @@ inline Info header(std::istream& in,const std::filesystem::path& path) {
  if(magic!="HOI5_SAVE" || !(in>>info.format>>std::quoted(info.version)>>info.seed>>info.hours>>std::quoted(info.country)>>info.length>>info.checksum)) throw std::runtime_error("Invalid save header");
  in.ignore(std::numeric_limits<std::streamsize>::max(),'\n');if(info.length>512*1024*1024)throw std::runtime_error("Save exceeds size limit");return info;
 }
-inline void writeGame(const std::filesystem::path& path,World& world,SimulationClock& clock,bool overwrite=false) {
+struct CapturedGame { unsigned seed; int hours; std::string country, bytes; };
+inline CapturedGame captureGame(World& world,SimulationClock& clock) {
  world.ensureDemographics();
  if(world.demographicEconomyDirty)world.rebuildEconomy();
- std::stringstream payload(std::ios::in|std::ios::out|std::ios::binary);Archive archive(payload,false);archive(world,clock);auto bytes=payload.str();
- std::filesystem::create_directories(path.parent_path());auto temporary=path;temporary+=".tmp";
+ std::stringstream payload(std::ios::in|std::ios::out|std::ios::binary);Archive archive(payload,false);archive(world,clock);
+ return {world.campaignSeed,clock.elapsedHours,std::string(world.countryNames[world.controlledCountry]),std::move(payload).str()};
+}
+inline void writeCapturedGame(const std::filesystem::path& path,const CapturedGame& save,bool overwrite=false) {
+ std::filesystem::create_directories(path.parent_path());auto temporary=path;
+ temporary+="."+std::to_string(std::random_device{}())+".tmp";
  try {
   std::ofstream out(temporary,std::ios::binary|std::ios::trunc);
-  out<<"HOI5_SAVE\n"<<formatVersion<<' '<<std::quoted(std::string(gameVersion))<<' '<<world.campaignSeed<<' '<<clock.elapsedHours<<' '<<std::quoted(std::string(world.countryNames[world.controlledCountry]))<<' '<<bytes.size()<<' '<<hash(bytes)<<'\n';
-  out.write(bytes.data(),bytes.size());out.close();if(!out)throw std::runtime_error("Could not write save");
+  out<<"HOI5_SAVE\n"<<formatVersion<<' '<<std::quoted(std::string(gameVersion))<<' '<<save.seed<<' '<<save.hours<<' '<<std::quoted(save.country)<<' '<<save.bytes.size()<<' '<<hash(save.bytes)<<'\n';
+  out.write(save.bytes.data(),save.bytes.size());out.close();if(!out)throw std::runtime_error("Could not write save");
   if(!overwrite && std::filesystem::exists(path))throw std::runtime_error("Save already exists");
 #ifdef _WIN32
   if(!MoveFileExW(temporary.c_str(),path.c_str(),MOVEFILE_WRITE_THROUGH|(overwrite?MOVEFILE_REPLACE_EXISTING:0)))
@@ -33,13 +38,16 @@ inline void writeGame(const std::filesystem::path& path,World& world,SimulationC
 #endif
  }catch(...){std::error_code ec;std::filesystem::remove(temporary,ec);throw;}
 }
+inline void writeGame(const std::filesystem::path& path,World& world,SimulationClock& clock,bool overwrite=false) {
+ writeCapturedGame(path,captureGame(world,clock),overwrite);
+}
 inline World readGame(const std::filesystem::path& path,SimulationClock& clock) {
  std::ifstream input(path,std::ios::binary);auto info=header(input,path);
  if(info.format<1 || info.format>formatVersion)throw std::runtime_error("Unsupported save format");
  std::string bytes(info.length,'\0');input.read(bytes.data(),bytes.size());
  if(!input || input.peek()!=std::char_traits<char>::eof() || hash(bytes)!=info.checksum)throw std::runtime_error("Damaged save file");
  const auto decode=[&](bool legacy) {
- std::stringstream payload(bytes,std::ios::in|std::ios::out|std::ios::binary);Archive archive(payload,true);archive.legacyWorld=legacy;archive.demographicFormat=info.format>=3;archive.strategicFormat=info.format>=4;archive.researchFormat=info.format>=5;archive.vehicleFormat=info.format>=6;archive.exclusiveResearchFormat=info.format>=7;archive.strategyFormat=info.format>=8;archive.visualFormat=info.format>=9;archive.vehicleMarketFormat=info.format>=10;archive.aircraftModelsFormat=info.format>=12;World candidate;SimulationClock candidateClock;archive(candidate,candidateClock);
+ std::stringstream payload(bytes,std::ios::in|std::ios::out|std::ios::binary);Archive archive(payload,true);archive.legacyWorld=legacy;archive.demographicFormat=info.format>=3;archive.strategicFormat=info.format>=4;archive.researchFormat=info.format>=5;archive.vehicleFormat=info.format>=6;archive.exclusiveResearchFormat=info.format>=7;archive.strategyFormat=info.format>=8;archive.visualFormat=info.format>=9;archive.vehicleMarketFormat=info.format>=10;archive.aircraftModelsFormat=info.format>=12;archive.warOutcomeFormat=info.format>=15;World candidate;SimulationClock candidateClock;archive(candidate,candidateClock);
  if(payload.peek()!=std::char_traits<char>::eof() || candidate.size<1 || candidate.size>150 || candidate.tiles.size()!=std::size_t(candidate.size*candidate.size) || candidate.profiles.empty() || candidate.profiles.size()>30 || candidate.controlledCountry<0 || candidate.controlledCountry>=int(candidate.profiles.size()) || candidateClock.speed<1 || candidateClock.speed>5)throw std::runtime_error("Invalid saved world");
  if(info.format>=9){
   if(candidate.visualState.nextId==0||candidate.visualState.effects.size()>128||candidate.visualState.scars.size()>candidate.tiles.size())throw std::runtime_error("Invalid saved visual state");
@@ -152,11 +160,17 @@ inline World readGame(const std::filesystem::path& path,SimulationClock& clock) 
 }
 inline std::vector<Info> list(const std::filesystem::path& directory) {
  std::vector<Info> result;std::error_code ec;
+ std::map<std::filesystem::path,std::filesystem::file_time_type> modified;
  for(std::filesystem::directory_iterator it(directory,ec),end;!ec && it!=end;it.increment(ec)) {
   if(it->path().extension()!=".h5save")continue;
+  std::error_code timeError;const auto time=it->last_write_time(timeError);
+  modified[it->path()]=timeError?std::filesystem::file_time_type::min():time;
   try {std::ifstream input(it->path(),std::ios::binary);result.push_back(header(input,it->path()));}
   catch(const std::exception& e){Info info;info.path=it->path();info.error=e.what();result.push_back(info);}
  }
- std::ranges::sort(result,[](const Info& a,const Info& b){return a.path.filename()>b.path.filename();});return result;
+ std::ranges::sort(result,[&](const Info& a,const Info& b){
+  if(modified[a.path]!=modified[b.path])return modified[a.path]>modified[b.path];
+  return a.path.filename()<b.path.filename();
+ });return result;
 }
 }

@@ -18,6 +18,8 @@ struct ResearchPanel {
     ResearchState* state=nullptr;
     std::function<void()> close;
     std::function<bool(int,const std::string&)> switchBranch;
+    std::function<bool(int,const std::string&,bool)> startResearch;
+    std::function<void(int)> cancelResearch;
     std::function<double()> treasury;
     std::string switchError;
     std::string hoverTitle,hoverDetail;
@@ -234,7 +236,10 @@ struct ResearchPanel {
                 y+=46;
             }
             if(research.available(t->id))button(target,font,{{x,y+10},{300,36}},"Начать исследование",[this,id=t->id]{
-                if(state->slots[slot].technology.empty())state->start(slot,id);else pending=id;
+                if(state->slots[slot].technology.empty()) {
+                    if(startResearch) startResearch(slot,id,false);
+                    else state->start(slot,id);
+                }else pending=id;
             });
             y+=58;
             if(!research.slots[slot].technology.empty()) {
@@ -263,7 +268,14 @@ struct ResearchPanel {
             } else {
                 text(target,font,pending=="__cancel"?"Отменить исследование? Прогресс будет сброшен.":"Заменить исследование? Старый прогресс будет сброшен.",{40,300},19);
                 text(target,font,"Потраченные средства не возвращаются.",{40,335});
-                button(target,font,{{40,380},{180,40}},pending=="__cancel"?"Отменить":"Заменить",[this]{if(pending=="__cancel")state->cancel(slot);else state->start(slot,pending,true);pending.clear();});
+                button(target,font,{{40,380},{180,40}},pending=="__cancel"?"Отменить":"Заменить",[this] {
+                    if(pending=="__cancel") {
+                        if(cancelResearch) cancelResearch(slot);
+                        else state->cancel(slot);
+                    } else if(startResearch) startResearch(slot,pending,true);
+                    else state->start(slot,pending,true);
+                    pending.clear();
+                });
                 button(target,font,{{240,380},{180,40}},"Назад",[this]{pending.clear();});
             }
         }

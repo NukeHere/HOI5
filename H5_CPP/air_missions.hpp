@@ -33,6 +33,13 @@ struct AirSalvo {
     std::vector<InboundInterceptor> inbound;
     bool terminalReactionSpent = false;
     int sourceAircraft = -1;
+    unsigned visualSeed{}; // Presentation only; old saves safely default to zero.
+    template<class Archive> void saveFields(Archive& archive){
+        // Preserve the existing aggregate byte order. The transient visual ID
+        // must not change the campaign format or invalidate older saves.
+        archive(owner,origin,target,current,count,weapon,distance,remaining,interceptability,
+            strategic,sourceWing,targetObject,inbound,terminalReactionSpent,sourceAircraft);
+    }
 };
 
 inline double emergencyGuidanceLoss(std::string_view type) {

@@ -18,7 +18,7 @@ struct Browser {
     enum class Mode { load,save };
     enum class Dialog { none,newName,rename,overwrite };
     enum class Action { none,back,load };
-    std::filesystem::path directory,pendingPath;
+    std::filesystem::path directory,pendingPath,lastWritten,renamedFrom,renamedTo;
     std::vector<Info> files;
     Mode mode=Mode::load;
     Dialog dialog=Dialog::none;
@@ -36,6 +36,7 @@ struct Browser {
     static sf::IntRect rect(sf::Vector2u size,int x,int y,int w,int h) {return {{int(size.x/2)+x,int(size.y/2)+y},{w,h}};}
     void write(World& world,SimulationClock& clock,const std::filesystem::path& path,bool overwrite) {
         writeGame(path,world,clock,overwrite);dialog=Dialog::none;refresh(path);message="Игра сохранена";
+        lastWritten=path;
     }
     void confirm(World& world,SimulationClock& clock) {
         try {
@@ -43,7 +44,11 @@ struct Browser {
             const auto path=namedPath(directory,name);
             if(dialog==Dialog::rename) {
                 const auto old=files.at(selection).path;
-                if(path!=old) {if(std::filesystem::exists(path))throw std::runtime_error("Сохранение с таким именем уже существует");std::filesystem::rename(old,path);}
+                if(path!=old) {
+                    if(std::filesystem::exists(path))throw std::runtime_error("Сохранение с таким именем уже существует");
+                    std::filesystem::rename(old,path);
+                    renamedFrom=old;renamedTo=path;
+                }
                 dialog=Dialog::none;refresh(path);message="Сохранение переименовано";
             } else if(dialog==Dialog::newName) {
                 if(std::filesystem::exists(path)) {pendingPath=path;dialog=Dialog::overwrite;message.clear();}

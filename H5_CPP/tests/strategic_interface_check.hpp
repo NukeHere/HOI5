@@ -36,6 +36,13 @@ inline int checkStrategicInterface(const std::filesystem::path& output) {
     control("+ Новый удар");render("02-platform");
     control("Выбрать комплекс");render("02-source-picker");
     control("Комплекс №1 · (5, 10) · 100%");render("02-source-selected");
+    control("Выбрать комплекс");render("02-map-source-picker");
+    const auto sourcePoint=window.mapCoordsToPixel(origin+sf::Vector2f{0,42},camera);
+    if(panel.event(sf::Event::MouseButtonPressed{sf::Mouse::Button::Right,sourcePoint},world,0,window,camera) ||
+        panel.event(sf::Event::MouseButtonPressed{sf::Mouse::Button::Middle,sourcePoint},world,0,window,camera))
+        throw std::runtime_error("Map source picker consumed camera panning");
+    click(sourcePoint);render("02-map-source-selected");
+    if(panel.picking())throw std::runtime_error("Map source click did not finish selecting launcher");
     control("[ ] Ядерная боевая часть");render("02-platform-nuclear");
     control("Далее: выбрать рубеж на карте");render("03-launch-pick");
     click(window.mapCoordsToPixel(origin,camera));render("03-launch-selected");

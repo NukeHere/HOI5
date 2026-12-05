@@ -6,6 +6,7 @@ inline int checkSaveGame(const std::filesystem::path& directory) {
  for(int hour=1;hour<=72;++hour){original.advance(1,nullptr,hour==48?std::optional{1}:std::nullopt);clock.elapsedHours=hour;}
  clock.tickCount=72;clock.marketTickCount=1;clock.pendingMarketTicks=1;clock.speed=4;
  original.controlledCountry=1;
+ original.diplomacy.relation(0,1).warAggressor=0;
  original.ensureStrategicBrains();
  auto& strategicMemory=original.strategyCampaign.brains[1].memories[2];
  strategicMemory.crisisAidHour=24;strategicMemory.recoveredAfterAid=true;strategicMemory.aidGiven=2e6;
@@ -39,7 +40,7 @@ inline int checkSaveGame(const std::filesystem::path& directory) {
  {
   // The last released demographic format has no strategic suffix.
   std::stringstream payload(std::ios::in|std::ios::out|std::ios::binary);
-  hoi5::save::Archive archive(payload,false);archive.strategicFormat=false;archive.researchFormat=false;archive.vehicleFormat=false;archive.strategyFormat=false;archive.visualFormat=false;archive(original,clock);
+  hoi5::save::Archive archive(payload,false);archive.warOutcomeFormat=false;archive.strategicFormat=false;archive.researchFormat=false;archive.vehicleFormat=false;archive.strategyFormat=false;archive.warOutcomeFormat=false;archive.visualFormat=false;archive(original,clock);
   const auto data=payload.str();const auto oldPath=directory/"format3.h5save";
   {std::ofstream out(oldPath,std::ios::binary|std::ios::trunc);
    out<<"HOI5_SAVE\n3 "<<std::quoted(std::string(gameVersion))<<' '<<original.campaignSeed<<' '<<clock.elapsedHours<<' '
@@ -50,7 +51,7 @@ inline int checkSaveGame(const std::filesystem::path& directory) {
  }
  std::error_code ec;std::filesystem::remove(path,ec);
  {
-  std::stringstream payload(std::ios::in|std::ios::out|std::ios::binary);hoi5::save::Archive archive(payload,false);archive.visualFormat=false;archive(original,clock);
+  std::stringstream payload(std::ios::in|std::ios::out|std::ios::binary);hoi5::save::Archive archive(payload,false);archive.warOutcomeFormat=false;archive.visualFormat=false;archive(original,clock);
   const auto data=payload.str();const auto oldPath=directory/"format8.h5save";
   {std::ofstream out(oldPath,std::ios::binary|std::ios::trunc);out<<"HOI5_SAVE\n8 "<<std::quoted(std::string(gameVersion))<<' '<<original.campaignSeed<<' '<<clock.elapsedHours<<' '<<std::quoted(std::string(original.countryNames[original.controlledCountry]))<<' '<<data.size()<<' '<<hoi5::save::hash(data)<<'\n';out.write(data.data(),data.size());}
   hoi5::SimulationClock oldClock;auto old=hoi5::save::readGame(oldPath,oldClock);
@@ -82,7 +83,7 @@ inline int checkSaveGame(const std::filesystem::path& directory) {
   std::vector<double> previousPopulation(old.profiles.size());
   for(const auto& tile:old.tiles)if(tile.owner>=0)previousPopulation[tile.owner]+=tile.population;
   std::stringstream payload(std::ios::in|std::ios::out|std::ios::binary);
-  hoi5::save::Archive legacyArchive(payload,false);legacyArchive.demographicFormat=false;legacyArchive.strategicFormat=false;legacyArchive.researchFormat=false;legacyArchive.vehicleFormat=false;legacyArchive.strategyFormat=false;legacyArchive.visualFormat=false;legacyArchive(old,clock);
+  hoi5::save::Archive legacyArchive(payload,false);legacyArchive.warOutcomeFormat=false;legacyArchive.demographicFormat=false;legacyArchive.strategicFormat=false;legacyArchive.researchFormat=false;legacyArchive.vehicleFormat=false;legacyArchive.strategyFormat=false;legacyArchive.visualFormat=false;legacyArchive(old,clock);
   const auto data=payload.str();const auto legacyPath=directory/"format2.h5save";
   {std::ofstream out(legacyPath,std::ios::binary|std::ios::trunc);
    out<<"HOI5_SAVE\n2 "<<std::quoted(std::string(gameVersion))<<' '<<old.campaignSeed<<' '<<clock.elapsedHours<<' '
@@ -117,7 +118,7 @@ inline int checkSaveGame(const std::filesystem::path& directory) {
  expectFailure("truncated.h5save",bytes.substr(0,bytes.size()/2));
  auto future=bytes;const auto formatStart=future.find('\n')+1;future.replace(formatStart,future.find(' ',formatStart)-formatStart,std::to_string(hoi5::save::formatVersion+1));expectFailure("future.h5save",future);
  // The first public draft omitted the optional world suffix; retain its reader.
- std::stringstream legacyStream(std::ios::in|std::ios::out|std::ios::binary);hoi5::save::Archive legacyArchive(legacyStream,false);legacyArchive.legacyWorld=true;legacyArchive.demographicFormat=false;legacyArchive.strategicFormat=false;legacyArchive.researchFormat=false;legacyArchive.vehicleFormat=false;legacyArchive.strategyFormat=false;legacyArchive.visualFormat=false;const auto originalSeed=original.campaignSeed;original.campaignSeed=0;legacyArchive(original,clock);original.campaignSeed=originalSeed;
+ std::stringstream legacyStream(std::ios::in|std::ios::out|std::ios::binary);hoi5::save::Archive legacyArchive(legacyStream,false);legacyArchive.legacyWorld=true;legacyArchive.warOutcomeFormat=false;legacyArchive.demographicFormat=false;legacyArchive.strategicFormat=false;legacyArchive.researchFormat=false;legacyArchive.vehicleFormat=false;legacyArchive.strategyFormat=false;legacyArchive.visualFormat=false;const auto originalSeed=original.campaignSeed;original.campaignSeed=0;legacyArchive(original,clock);original.campaignSeed=originalSeed;
  const auto legacyBytes=legacyStream.str();std::ostringstream legacyHeader;
  legacyHeader<<"HOI5_SAVE\n1 "<<std::quoted(std::string(gameVersion))<<' '<<original.campaignSeed<<' '<<clock.elapsedHours<<' '<<std::quoted(std::string(original.countryNames[original.controlledCountry]))<<' '<<legacyBytes.size()<<' '<<hoi5::save::hash(legacyBytes)<<'\n';
  auto legacyPath=write("legacy.h5save",legacyHeader.str()+legacyBytes);auto legacyWorld=hoi5::save::readGame(legacyPath,restoredClock);
@@ -149,6 +150,12 @@ inline int checkSaveGame(const std::filesystem::path& directory) {
  browser.open(B::Mode::load,folder);click(0,-170);const auto written=std::filesystem::last_write_time(renamed);
  original.profiles[0].budget+=999;
  check(click(220,290)==B::Action::load && std::filesystem::last_write_time(renamed)==written,"Load button wrote a save");
+ const auto older=folder/"ZZZ-older.h5save",newer=folder/"AAA-newer.h5save";
+ std::filesystem::copy_file(renamed,older);std::filesystem::copy_file(renamed,newer);
+ std::filesystem::last_write_time(older,written-std::chrono::hours(2));
+ std::filesystem::last_write_time(newer,written+std::chrono::hours(2));
+ auto sorted=hoi5::save::list(folder);check(sorted.front().path==newer && sorted.back().path==older,"Saves are not ordered by write time");
+ check(renamedWorld.diplomacy.relation(0,1).warAggressor==0,"War aggressor was not persisted");
  bool invalid=false;try{hoi5::save::namedPath(folder,U"../outside");}catch(const std::exception&){invalid=true;}check(invalid,"Invalid filename accepted");
  std::cout<<"Browser named save, Cyrillic input, cancelled/confirmed overwrite, rename and load isolation passed.\n";
  std::cout<<"Save roundtrip, custom templates, 24-hour continuation, version mismatch, checksum, truncation and format checks passed. Size: "<<bytes.size()<<'\n';

@@ -128,6 +128,20 @@
             return strike.active() && strike.order.platform==hoi5::StrikePlatform::ground && strike.order.source==battery;
         });
     }
+    std::string orderMissileBatteryMove(hoi5::MissileBattery& battery,int target,bool* accepted=nullptr) {
+        if(accepted)*accepted=false;
+        if(battery.health<=0)return "Комплекс уничтожен";
+        if(strategicBatteryBusy(battery.id))return "Комплекс занят стратегическим ударом";
+        if(target<0 || target>=int(tiles.size()) || tiles[target].owner!=battery.owner || tiles[target].water)
+            return "Нужна своя сухопутная клетка";
+        auto route=landRoute(battery.tile,target,[&](int next) {
+            return tiles[next].owner==battery.owner && !tiles[next].water && !defended(next,battery.owner);
+        });
+        if(target!=battery.tile && route.empty())return "Нет маршрута для комплекса";
+        battery.route=std::move(route);battery.movementHours=0.;
+        if(accepted)*accepted=true;
+        return "Комплекс: приказ перемещения принят";
+    }
     bool strategicGroundCanEnter(int owner,int tile) const {
         return tile>=0 && tile<int(tiles.size()) && !tiles[tile].water && tiles[tile].supply>=.25 &&
             (tiles[tile].owner<0 || diplomacy.canTransit(owner,tiles[tile].owner)) && !defended(tile,owner);
@@ -284,6 +298,8 @@
         }
     }
     bool strategicImpact(hoi5::StrategicStrike& strike,hoi5::AirSalvo& salvo) {
+        const auto scatter=hoi5::strategicImpactOffset(strike.id,salvo.visualSeed,salvo.target,campaignSeed);
+        const sf::Vector2f impactOffset{float(scatter[0]/38.),float(-scatter[1]/38.)};
         struct Snapshot {double buildings{},civilians{};int soldiers{};};
         const auto inside=[&](int tile) {return hoi5::airHexDistance(tile,salvo.target,size)<=(strike.order.nuclear?1:0);};
         const auto measure=[&] {
@@ -300,7 +316,7 @@
             for(const auto& unit:divisions)if(unit.combat.strength>0 && inside(unit.r*size+unit.q))state.soldiers+=unit.manpower;
             return state;
         };
-        const auto before=measure();bool changed=false;
+        const auto before=measure();bool changed=false;const auto firstEffect=visualState.nextId;
         const double batteryHealth=[&]{double n=0;for(const auto& b:strategic.batteries)if(inside(b.tile))n+=b.health;return n;}();
         if(strike.order.nuclear) {
             if(strategyCampaign.firstNuclearOwner<0) {
@@ -331,12 +347,14 @@
             for(auto& profile:profiles)profile.population=0.;
             for(const auto& tile:tiles)if(tile.owner>=0)profiles[tile.owner].population+=tile.population;
             demographicEconomyDirty=changed=true;
-            addAirVisual(salvo.owner,salvo.target,salvo.target,5,true,false,2);
+            addAirVisual(salvo.owner,salvo.target,salvo.target,5,true,false,2,impactOffset);
         } else {
             salvo.targetObject=strategicObject(strike.order,salvo.target);
-            if(!salvo.targetObject.empty())resolveAirImpact(salvo,changed,true);
-            else addAirVisual(salvo.owner,salvo.target,salvo.target,5,true,false,3);
+            if(!salvo.targetObject.empty())resolveAirImpact(salvo,changed,true,impactOffset);
+            else addAirVisual(salvo.owner,salvo.target,salvo.target,5,true,false,3,impactOffset);
         }
+        // A missile still reaches the ground when its damage roll misses.
+        if(visualState.nextId==firstEffect)addAirVisual(salvo.owner,salvo.target,salvo.target,5,true,false,3,impactOffset);
         const auto after=measure();
         double survivingBatteries=0.;for(const auto& b:strategic.batteries)if(inside(b.tile))survivingBatteries+=b.health;
         strike.buildingDamage+=std::max(0.,before.buildings-after.buildings);
@@ -359,7 +377,9 @@
             battery.movementHours+=hours;
             while(!battery.route.empty() && battery.movementHours>=6.) {
                 const int next=battery.route.front();
-                if(!strategicGroundCanEnter(battery.owner,next))break;
+                const bool canEnter=strategicBatteryBusy(battery.id)?strategicGroundCanEnter(battery.owner,next):
+                    next>=0 && next<int(tiles.size()) && tiles[next].owner==battery.owner && !tiles[next].water && !defended(next,battery.owner);
+                if(!canEnter)break;
                 battery.tile=next;battery.route.pop_front();battery.movementHours-=6.;
             }
             if(battery.route.empty()) {battery.movementHours=0.;if(moving)arrivedBatteries.insert(battery.id);}
@@ -441,7 +461,7 @@
                     const double distance=hoi5::airHexDistance(order.origin,target,size);
                     hoi5::AirSalvo salvo{order.owner,order.origin,target,order.origin,1,weapon,distance,distance,
                         hoi5::weaponInterceptability(*weapon,distance),true,-1};
-                    salvo.sourceAircraft=strike.aircraftType;strike.projectiles.push_back(std::move(salvo));
+                    salvo.sourceAircraft=strike.aircraftType;salvo.visualSeed=unsigned(i+1);strike.projectiles.push_back(std::move(salvo));
                 }
                 strike.payloadHeld=false;strike.phase=hoi5::StrikePhase::missiles;continue;
             }

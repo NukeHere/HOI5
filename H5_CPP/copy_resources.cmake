@@ -1,2 +1,8 @@
-file(COPY "${RESOURCE_SOURCE}/assets" "${RESOURCE_SOURCE}/data" "${RESOURCE_SOURCE}/music"
-    "${RESOURCE_SOURCE}/sounds" DESTINATION "${RESOURCE_DESTINATION}")
+foreach(resource_directory assets data music sounds)
+    if(EXISTS "${RESOURCE_SOURCE}/${resource_directory}")
+        file(COPY "${RESOURCE_SOURCE}/${resource_directory}" DESTINATION "${RESOURCE_DESTINATION}")
+    elseif((resource_directory STREQUAL "assets" OR resource_directory STREQUAL "data")
+           AND NOT IS_DIRECTORY "${RESOURCE_DESTINATION}/${resource_directory}")
+        message(FATAL_ERROR "Missing game resources: ${resource_directory}")
+    endif()
+endforeach()

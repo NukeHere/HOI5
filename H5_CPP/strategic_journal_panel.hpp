@@ -12,10 +12,10 @@ class StrategicJournalPanel {
     sf::FloatRect closeHit;
 public:
     bool open{};
-    void event(const sf::Event& event) {
+    void event(const sf::Event& event,sf::Keyboard::Key toggleKey=sf::Keyboard::Key::F5) {
         if(!open)return;
         if(const auto* key=event.getIf<sf::Event::KeyPressed>()) {
-            if(key->code==sf::Keyboard::Key::Escape || key->code==sf::Keyboard::Key::F5)open=false;
+            if(key->code==sf::Keyboard::Key::Escape || (toggleKey!=sf::Keyboard::Key::Unknown && key->code==toggleKey))open=false;
             if(key->code==sf::Keyboard::Key::PageDown)scroll+=20;
             if(key->code==sf::Keyboard::Key::PageUp)scroll-=20;
             if(key->code==sf::Keyboard::Key::Down)++scroll;

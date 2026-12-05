@@ -88,7 +88,7 @@ inline void loadCountryNames(const std::filesystem::path& data) {
     }
 }
 
-inline auto countryIdentities(unsigned seed) {
+inline auto countryIdentities(unsigned seed,bool solo = true) {
     PythonSeed input{seed ^ 0xC017u};
     std::mt19937 rng(input);
     const auto shuffle = [&](auto fallback,const auto& custom) {
@@ -112,8 +112,7 @@ inline auto countryIdentities(unsigned seed) {
     };
     auto names = shuffle(countryNames,customNames[0]);
     auto rulers = shuffle(rulerNames,customNames[1]);
-    names[0] = "Player";
-    rulers[0] = "";
+    if(solo) {names[0]="Player";rulers[0]="";}
     return std::pair{names,rulers};
 }
 

@@ -128,6 +128,11 @@ struct CountryPolitics {
         }
         support = (.50*groups[0]+.30*social+.20*factions)*.85 + groups[1]*.12 + groups[2]*.03;
     }
+    void warOutcomeSupport(double delta) {
+        for(auto& group:groups)group=std::clamp(group+delta,0.,1.);
+        legitimacy=std::clamp(legitimacy+delta*.5,0.,1.);
+        refreshSupport();
+    }
     std::map<std::pair<ForeignAction,int>,int> cooldowns;
 
     bool warReadiness(bool bot = false) const {
@@ -199,6 +204,11 @@ struct Relation {
     std::array<int,2> initialLand{};
     std::set<ForeignAction> treaties;
     std::set<int> embargoes, transitGrantors;
+    int warAggressor=-1;
+    template<class Archive> void saveFields(Archive& a) {
+        a(opinion,grievance,respect,fear,trust,crisis,war,truceUntil,warStarted,warLosses,initialLand,treaties,embargoes,transitGrantors);
+        if(a.warOutcomeFormat)a(warAggressor);
+    }
 };
 
 struct ForeignOffer {
@@ -416,6 +426,7 @@ struct Diplomacy {
         auto& ties = relation(entrant,enemy);
         ties.war = true;
         ties.warStarted = day;
+        ties.warAggressor = -1; // An allied entry alone does not identify the original aggressor.
         ties.warLosses = {};
         ties.initialLand = {};
         ties.crisis = 100.;
@@ -538,6 +549,7 @@ struct Diplomacy {
                 goals.erase(opposite);
                 r.war = true;
                 r.warStarted = day;
+                r.warAggressor = actor;
                 r.warLosses = {};
                 r.initialLand = {};
                 r.crisis = 100;
@@ -693,6 +705,12 @@ struct Diplomacy {
             r.crisis = 0;
         }
         if (action == A::peace) {
+            const bool exhausting=day-r.warStarted>=90 || r.warLosses[0].people+r.warLosses[1].people>=10000;
+            for(int country:{offer.actor,offer.target}) {
+                const double change=country==r.warAggressor?-.04:exhausting?.05:0.;
+                countries[country].warOutcomeSupport(change);
+                if(change!=0.)record(change>0?"Мир после изнуряющей войны: поддержка правительства выросла":"Агрессия не принесла победы: поддержка правительства снизилась",country);
+            }
             r.war = false;
             r.truceUntil = day+30;
         }

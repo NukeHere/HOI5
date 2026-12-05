@@ -442,10 +442,9 @@
         return equipmentProductionCost(key);
     }
     void mergePlayerVehicleLines() {
-        const int owner=controlledCountry;
         // Countries managed by AI keep their own model selection policy.
         for(int country=0;country<int(productionPlans.size()) && country<int(vehicleCountries.size());++country) {
-            if(country==owner)continue;
+            if(humanProduction(country))continue;
             std::erase_if(productionPlans[country],[&](const auto& entry) {
                 if(const int id=hoi5::vehicleRecipeId(entry.recipe)) {
                     if(!hoi5::vehicleUpgrade(entry.recipe) && vehicleCountries[country].owned.contains(id) && vehicleModels.find(id))
@@ -455,12 +454,13 @@
                 return false;
             });
         }
-        if(owner<0 || owner>=int(productionPlans.size()) || owner>=int(vehicleCountries.size()))return;
-        auto& legacy=vehicleCountries[owner].lines;
-        auto& plan=productionPlans[owner];
-        for(const auto& line:legacy)if(vehicleCountries[owner].owned.contains(line.model) && vehicleModels.find(line.model))
-            plan.push_back({hoi5::vehicleRecipeKey(line.model),line.power});
-        legacy.clear();
+        for(int country=0;country<int(productionPlans.size()) && country<int(vehicleCountries.size());++country) {
+            if(!humanProduction(country))continue;
+            auto& vehicle=vehicleCountries[country];
+            for(const auto& line:vehicle.lines)if(vehicle.owned.contains(line.model) && vehicleModels.find(line.model))
+                productionPlans[country].push_back({hoi5::vehicleRecipeKey(line.model),line.power});
+            vehicle.lines.clear();
+        }
     }
     hoi5::Production fundedProduction(int country,int hours) const {
         auto result=production[country];double money=std::max(0.,profiles[country].budget);
