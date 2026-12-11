@@ -1,6 +1,29 @@
 #pragma once
 #include "visual/strategic_art.hpp"
 
+// Presentation keeps fractional progress between discrete simulation updates.
+class ProjectileMotion {
+public:
+    using Key=std::tuple<int,int,int,int,std::string_view,unsigned>;
+    void beginFrame() { ++frame; }
+    float progress(const Key& key,const hoi5::AirSalvo& salvo,float dt) {
+        const float target=float(std::clamp(1-salvo.remaining/std::max(.001,salvo.distance),0.,1.));
+        auto& motion=entries.try_emplace(key,Motion{target,target,frame}).first->second;
+        if(target+1e-4f<motion.target)motion.progress=0.f;
+        motion.target=target;
+        motion.frame=frame;
+        motion.progress+=(target-motion.progress)*(-std::expm1(-10.f*dt));
+        return motion.progress;
+    }
+    void endFrame() {
+        std::erase_if(entries,[&](const auto& entry){return entry.second.frame!=frame;});
+    }
+private:
+    struct Motion {float progress,target;unsigned frame;};
+    std::map<Key,Motion> entries;
+    unsigned frame{};
+};
+
 // Included after World and the shared SFML drawing helpers.
 class StrategicPanel {
     struct Hit { sf::FloatRect rect;std::function<void()> action;std::string caption; };
@@ -10,7 +33,52 @@ class StrategicPanel {
     hoi5::StrategicOrder draft;
     std::string message;
     bool embedded{},sourcePicker{};
+    struct LauncherVisual {
+        sf::Vector2f point;
+        sf::Angle heading=sf::degrees(-25);
+    };
+    std::map<int,LauncherVisual> launcherVisuals;
+    ProjectileMotion rockets;
     static constexpr sf::Color ink{218,229,241},muted{150,171,194},gold{242,188,91},blue{107,197,243};
+public:
+    sf::Vector2f launcherPoint(const hoi5::MissileBattery& battery,int size) const {
+        if (const auto found=launcherVisuals.find(battery.id);found!=launcherVisuals.end())
+            return found->second.point;
+        return center(battery.tile%size,battery.tile/size);
+    }
+private:
+    template<class Mark>
+    void drawLaunchers(sf::RenderTarget& window,const World& world,int owner,float pixel,float dt,Mark marker) {
+        std::set<int> visible;
+        for (const auto& battery:world.strategic.batteries) {
+            if (battery.health<=0 || battery.tile<0 || battery.tile>=int(world.tiles.size()) ||
+                (battery.owner!=owner && !world.diplomacy.hostile(owner,battery.owner))) continue;
+            visible.insert(battery.id);
+            const auto from=center(battery.tile%world.size,battery.tile/world.size);
+            sf::Vector2f goal=from,direction{};
+            if (!battery.route.empty() && battery.route.front()>=0 && battery.route.front()<int(world.tiles.size())) {
+                const int next=battery.route.front();
+                direction=center(next%world.size,next/world.size)-from;
+                goal+=direction*float(std::clamp(battery.movementHours/6.,0.,1.));
+            }
+            auto& motion=launcherVisuals.try_emplace(battery.id,LauncherVisual{goal}).first->second;
+            const auto travel=goal-motion.point;
+            if (travel.lengthSquared()>.25f) {
+                motion.point+=travel*(1.f-std::exp(-10.f*dt));
+                motion.heading=sf::radians(std::atan2(travel.y,travel.x));
+            } else {
+                motion.point=goal;
+                if (direction.lengthSquared()>0) motion.heading=sf::radians(std::atan2(direction.y,direction.x));
+            }
+            marker(motion.point,battery.owner==owner?blue:sf::Color(243,113,91),radius*.23f);
+            if(open && draft.platform==hoi5::StrikePlatform::ground && battery.id==draft.source)
+                marker(motion.point,gold,radius*.38f);
+            if(open && sourcePicker && draft.platform==hoi5::StrikePlatform::ground && battery.owner==owner)
+                marker(motion.point,blue,std::max(radius*.5f,18.f*pixel));
+            hoi5::visual::drawMissileLauncher(window,motion.point+sf::Vector2f{0,42},std::max(1.f,pixel*.25f),motion.heading);
+        }
+        std::erase_if(launcherVisuals,[&](const auto& item){return !visible.contains(item.first);});
+    }
     std::string cell(int tile,int size) const {return tile<0?"не выбран":"("+std::to_string(tile%size)+", "+std::to_string(tile/size)+")";}
     std::vector<int> sources(const World& world) const {
         std::vector<int> result;
@@ -63,7 +131,7 @@ public:
             const auto available=sources(world);int nearest=-1;float distance=28.f;
             for(int id:available) {
                 const auto* battery=world.missileBattery(id);
-                const auto p=sf::Vector2f(window.mapCoordsToPixel(center(battery->tile%world.size,battery->tile/world.size)+sf::Vector2f{0,42},camera));
+                const auto p=sf::Vector2f(window.mapCoordsToPixel(launcherPoint(*battery,world.size)+sf::Vector2f{0,42},camera));
                 const float d=std::hypot(point.x-p.x,point.y-p.y);
                 if(d<distance){distance=d;nearest=id;}
             }
@@ -90,7 +158,7 @@ public:
         }
         return true;
     }
-    void drawMap(sf::RenderWindow& window,const World& world,const sf::View& camera,int owner) const {
+    void drawMap(sf::RenderWindow& window,const World& world,const sf::View& camera,int owner,float dt) {
         const auto previous=window.getView();window.setView(camera);
         const float pixel=camera.getSize().x/std::max(1u,window.getSize().x);
         const auto zone=[&](const std::vector<unsigned char>& cells,sf::Color color) {
@@ -113,26 +181,21 @@ public:
             }
             window.draw(fill);window.draw(edges);
         };
-        const auto marker=[&](int tile,sf::Color color,float radius) {
-            if(tile<0 || tile>=int(world.tiles.size()))return;
-            sf::CircleShape ring(radius,6);ring.setOrigin({radius,radius});ring.setPosition(center(tile%world.size,tile/world.size));
+        const auto pointMarker=[&](sf::Vector2f point,sf::Color color,float radius) {
+            sf::CircleShape ring(radius,6);ring.setOrigin({radius,radius});ring.setPosition(point);
             ring.setFillColor({color.r,color.g,color.b,26});ring.setOutlineColor(color);ring.setOutlineThickness(2.5f);window.draw(ring);
+        };
+        const auto marker=[&](int tile,sf::Color color,float radius) {
+            if(tile>=0 && tile<int(world.tiles.size())) pointMarker(center(tile%world.size,tile/world.size),color,radius);
         };
         const auto line=[&](int from,int to,sf::Color color) {
             if(from<0 || to<0)return;
             sf::VertexArray vertices(sf::PrimitiveType::Lines,2);vertices[0]={center(from%world.size,from/world.size),color};
             vertices[1]={center(to%world.size,to/world.size),color};window.draw(vertices);
         };
-        for(const auto& battery:world.strategic.batteries)if(battery.health>0 &&
-            (battery.owner==owner || world.diplomacy.hostile(owner,battery.owner))) {
-            marker(battery.tile,battery.owner==owner?blue:sf::Color(243,113,91),radius*.23f);
-            if(open && draft.platform==hoi5::StrikePlatform::ground && battery.id==draft.source)marker(battery.tile,gold,radius*.38f);
-            if(open && sourcePicker && draft.platform==hoi5::StrikePlatform::ground && battery.owner==owner)
-                marker(battery.tile,blue,std::max(radius*.5f,18.f*pixel));
-            const auto p=center(battery.tile%world.size,battery.tile/world.size);
-            hoi5::visual::drawMissileLauncher(window,p+sf::Vector2f{0,42},std::max(1.f,pixel*.25f));
-        }
-        if(open && step>=2 && draft.platform==hoi5::StrikePlatform::air && draft.source>=0 && draft.source<int(world.air.wings.size())) {
+        drawLaunchers(window,world,owner,pixel,dt,pointMarker);
+        const bool preview=open && step>=2 && step<=4;
+        if(preview && draft.platform==hoi5::StrikePlatform::air && draft.source>=0 && draft.source<int(world.air.wings.size())) {
             const int type=world.strategicAircraftType(draft);
             if(type>=0) {
                 const auto& wing=world.air.wings[draft.source];const float range=float(hoi5::aircraftTypes[type].range)*spacing;
@@ -140,7 +203,7 @@ public:
                 circle.setFillColor(sf::Color::Transparent);circle.setOutlineColor(blue);circle.setOutlineThickness(3.f);window.draw(circle);
             }
         }
-        if(open && step>=2 && draft.origin>=0) {
+        if(preview && draft.origin>=0) {
             const auto& weapon=hoi5::munitions[draft.weapon];
             std::vector<unsigned char> range(world.tiles.size()),dead(world.tiles.size()),blast(world.tiles.size());
             for(int tile=0;tile<int(world.tiles.size());++tile) {
@@ -157,6 +220,7 @@ public:
                 line(draft.origin,target,gold);marker(target,gold,radius*.88f);
             }
         }
+        rockets.beginFrame();
         for(const auto& strike:world.strategic.strikes) {
             const bool friendly=strike.order.owner==owner;
             if(friendly && strike.phase==hoi5::StrikePhase::approaching)marker(strike.current,blue,radius*.3f);
@@ -165,19 +229,18 @@ public:
                 for(const auto& salvo:strike.projectiles){
                     if(drawn[salvo.target]++>=3)continue;
                     const auto scatter=hoi5::strategicImpactOffset(strike.id,salvo.visualSeed,salvo.target,world.campaignSeed);
+                    if(world.matchingProjectileVisual(salvo,{float(scatter[0]/38.),float(-scatter[1]/38.)}))continue;
                     const auto from=center(salvo.origin%world.size,salvo.origin/world.size);
                     const auto to=center(salvo.target%world.size,salvo.target/world.size)+sf::Vector2f{float(scatter[0]*90/38),float(-scatter[1]*90/38)};
-                    const float t=float(std::clamp(1-salvo.remaining/std::max(.001,salvo.distance),0.,1.));
-                    const bool ballistic=salvo.weapon->type=="ballistic_missile"||salvo.weapon->type=="heavy_strategic_missile";
-                    const float rise=ballistic?std::min(240.f,std::hypot(to.x-from.x,to.y-from.y)*.18f):22.f;
-                    const auto point=from+(to-from)*t+sf::Vector2f{0,-rise*std::sin(std::numbers::pi_v<float>*t)};
-                    const auto direction=(to-from)+sf::Vector2f{0,-rise*std::numbers::pi_v<float>*std::cos(std::numbers::pi_v<float>*t)};
-                    hoi5::visual::drawStrategicRocket(window,point,direction,std::max(1.f,pixel*.30f),world.airVisualSeconds);
+                    const float t=rockets.progress({strike.id,salvo.origin,salvo.target,salvo.owner,salvo.weapon->key,
+                        salvo.visualSeed?salvo.visualSeed:unsigned(drawn[salvo.target])},salvo,dt);
+                    const auto art=hoi5::visual::projectileArt(salvo.weapon->type);
+                    const auto pose=hoi5::visual::projectilePose(from,to,t,art);
+                    hoi5::visual::drawStrategicRocket(window,pose.point,pose.direction,std::max(1.f,pixel*.30f),world.airVisualSeconds,art);
                 }
             }
-            if(strike.phase==hoi5::StrikePhase::finished && world.strategic.hours-strike.finished<24.)
-                for(int target:strike.affectedTargets)marker(target,strike.order.nuclear?sf::Color(255,99,48):gold,radius*(strike.order.nuclear?1.8f:.45f));
         }
+        rockets.endFrame();
         window.setView(previous);
     }
     void draw(sf::RenderWindow& window,const sf::Font& font,World& world,int owner,sf::FloatRect region={}) {

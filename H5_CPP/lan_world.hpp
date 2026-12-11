@@ -180,8 +180,7 @@ inline void applyCommand(World& world, const ReceivedCommand& input) {
         if (edit==Edit::add) {
             if(plan.size()>=256 || command.amount<0 || command.amount>1e6) break;
             if(const auto* recipe=productionRecipe(command.text);recipe && recipe->building==industry) {
-                const auto requirement=World::recipeResearch(command.text);
-                if(!requirement.empty() && !world.research[country].completed.contains(requirement)) break;
+                if(!world.canAcquireResource(country,command.text))break;
                 plan.push_back({recipe->id,command.amount});
             } else if (const auto model=vehicleRecipeId(command.text);
                 model>0 && world.vehicleModels.find(model) && world.vehicleCountries[country].owned.contains(model)) {
@@ -207,7 +206,7 @@ inline void applyCommand(World& world, const ReceivedCommand& input) {
             const bool buy=command.target!=0;
             const auto limit=buy ? capacity : capacity*2*world.diplomacy.countries[country].exportLimit;
             const auto delta=Market::orderStep(command.text,command.value&1,command.value&2);
-            world.market.changeContract(country,price->first,buy,command.value&4 ? -delta : delta,limit);
+            world.changeResourceContract(country,price->first,buy,command.value&4 ? -delta : delta,limit);
         }
         break;
     case Order::tax:
@@ -341,15 +340,20 @@ inline void applyCommand(World& world, const ReceivedCommand& input) {
 inline void assignControllers(World& world, const Lobby& lobby, int host) {
     world.networkGame = true;
     const auto human = [&](int owner) { return owner < lobby.count && !lobby.players[owner].empty(); };
-    for (int country=0;country<maxCountries;++country) world.networkHumans[country]=human(country);
+    for (int country=0;country<maxCountries;++country) {
+        world.networkHumans[country]=human(country);
+        world.networkDisabledBots[country]=country<lobby.count && !human(country) && lobby.disabledBots[country];
+    }
     world.controlledCountry=host;
     world.useLanNicknames(lobby.players);
     world.strategyCampaign.achievementsEnabled=false;
     world.refreshControlledSummary();
     world.updateStatus();
-    std::erase_if(world.supplyBots, [&](const BotSupplyState& bot) { return human(bot.owner); });
+    std::erase_if(world.supplyBots, [&](const BotSupplyState& bot) {
+        return human(bot.owner) || world.networkDisabledBots[bot.owner];
+    });
     for (int owner = 0; owner < int(world.profiles.size()); ++owner) {
-        if (human(owner) || (owner < int(world.capitals.size()) && world.capitals[owner] < 0) ||
+        if (human(owner) || world.networkDisabledBots[owner] || (owner < int(world.capitals.size()) && world.capitals[owner] < 0) ||
             std::ranges::find(world.supplyBots, owner, &BotSupplyState::owner) != world.supplyBots.end()) continue;
         world.startBot(world.campaignSeed, owner);
     }

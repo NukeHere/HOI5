@@ -20,7 +20,7 @@ inline int checkStrategicInterface(const std::filesystem::path& output) {
             sf::CircleShape hex(radius-2,6);hex.setOrigin({radius-2,radius-2});hex.setPosition(center(i%20,i/20));
             hex.setFillColor(world.tiles[i].owner==0?sf::Color(39,76,83):sf::Color(91,56,54));hex.setOutlineColor({94,110,120});hex.setOutlineThickness(1);window.draw(hex);
         }
-        panel.drawMap(window,world,camera,0);window.setView(gui);panel.draw(window,font,world,0);
+        panel.drawMap(window,world,camera,0,1.f/60.f);window.setView(gui);panel.draw(window,font,world,0);
         sf::Texture texture(window.getSize());texture.update(window);
         if(!texture.copyToImage().saveToFile(output/(name+".png")))throw std::runtime_error("UI capture failed");
         window.display();
@@ -65,6 +65,17 @@ inline int checkStrategicInterface(const std::filesystem::path& output) {
     render("07-result");
     if(world.strategic.strikes.front().result!=hoi5::StrikeResult::success)throw std::runtime_error("UI-created strike failed");
     control("К списку");render("08-history");
+    auto& launcher=world.strategic.batteries.front();
+    const auto oldPosition=panel.launcherPoint(launcher,world.size);
+    launcher.route={206};
+    world.advanceStrategicStrikes(6);
+    if (launcher.tile!=206) throw std::runtime_error("UI motion fixture could not move launcher");
+    const auto newPosition=center(6,10);
+    render("09-launcher-moving");
+    const auto visual=panel.launcherPoint(launcher,world.size);
+    if ((visual-oldPosition).dot(newPosition-oldPosition)<=0 ||
+        (newPosition-visual).dot(newPosition-oldPosition)<=0)
+        throw std::runtime_error("Launcher rendering snapped to destination instead of interpolating");
     std::cout<<"Strategic interface: real button -> platform -> launch hex -> target -> confirmation -> preparation -> result passed\n";
     return 0;
 }

@@ -4,6 +4,42 @@ inline int checkResearchEffects() {
     const auto close=[](double a,double b){return std::abs(a-b)<1e-7*std::max(1.,std::abs(b));};
     auto world=generateWorld(20,2,188277,1);world.ensureResearch();
     const auto baseline=world.research[0].completed;
+    for(const std::string_view key:{"tactical_cruise_missile","small_ballistic_missile","heavy_strategic_missile","nuclear_warhead"}) {
+        world.capacities[0][hoi5::storageBucket(key)]=1e8;
+        const auto technology=World::recipeResearch(key);
+        check(!technology.empty() && !world.canAcquireResource(0,key),"Starting strategic technology restriction missing");
+        check(!world.changeResourceContract(0,key,true,1.,1e8),"Locked item accepted as a purchase");
+        check(world.market.changeContract(0,key,true,1.,1e8),"Could not simulate an existing purchase contract");
+        const auto filled=[&] {
+            const auto orders=world.forecastMarketPlan(0);
+            return std::ranges::any_of(orders.fills,[&](const auto& fill){
+                return fill.resource==key && fill.buyer==0 && fill.amount>0.;
+            });
+        };
+        check(!filled(),"Existing contract bypassed research");
+        world.research[0].completed.insert(technology);
+        check(filled(),"Unlocked item could not be purchased");
+        world.research[0].completed.erase(technology);
+        check(world.changeResourceContract(0,key,true,-1.,1e8),"Could not remove a locked old contract");
+    }
+    {
+        const std::array<hoi5::MarketOrder,2> orders{{{0,"coal",true,100.},{0,"fertilizer",true,100.}}};
+        hoi5::MarketRules rules;
+        rules.budget=[](int){return 1e6;};
+        rules.externalAccess=[](int){return true;};
+        rules.externalLimit=[](int,bool){return 100.;};
+        rules.externalPrice=[](std::string_view,bool,int){return 1.;};
+        rules.stock=[](int,std::string_view){return 0.;};
+        rules.freeStorage=[](int,std::string_view){return 1e6;};
+        rules.bucket=[](std::string_view key){return key;};
+        rules.externalSupply={{"coal",100.},{"fertilizer",100.}};
+        const auto cleared=hoi5::clearMarket(orders,rules,0);
+        check(cleared.fills.size()==2 && close(cleared.remaining[0],50.) && close(cleared.remaining[1],50.),
+            "An earlier resource monopolized the shared external trade limit");
+    }
+    const auto initial=hoi5::startingStockpile(188277,world.profiles[0].scale);
+    check(close(world.stockpiles[0].at("tactical_cruise_missile"),initial.at("tactical_cruise_missile")*.25),
+        "Stock of a locked weapon was not quartered");
     world.tiles[world.capitals[0]].buildings[hoi5::industry].area=4;
     world.tiles[world.capitals[0]].buildings[hoi5::refinery]={1,1};
     hoi5::ProductionPlan plan{{"steel",100},{"oil_refining",100},{"guided_bomb",20}};
@@ -70,6 +106,27 @@ inline int checkResearchEffects() {
 }
 inline int checkResearchBots() {
     const auto check=[](bool value,const char* message){if(!value)throw std::runtime_error(message);};
+    {
+        auto switched=generateWorld(20,2,188278,1);
+        switched.startBots(188278);
+        switched.profiles[1].budget=1e9;
+        check(switched.controlCountry(1),"Could not take control of bot country");
+        switched.planResearchBots();
+        auto& state=switched.research[1];
+        const auto first=state.slots[0].technology;
+        check(!first.empty(),"An existing bot left its research slots idle after F4");
+        state.slots[0].hours=hoi5::researchTechnology(first)->days*24.-1.;
+        switched.advance(6);
+        check(state.completed.contains(first) && !state.slots[0].technology.empty() &&
+            state.slots[0].technology!=first,"F4 stopped research progress or stopped the next project");
+        check(switched.research[0].slots[0].technology.empty(),"Automatic research changed the human country");
+        switched.networkGame=true;
+        switched.networkHumans[1]=true;
+        state.slots={};
+        switched.planResearchBots();
+        check(std::ranges::none_of(state.slots,[](const auto& slot){return !slot.technology.empty();}),
+            "AI scheduled research for a LAN player");
+    }
     auto world=generateWorld(20,2,188278,1);world.ensureResearch();world.supplyBots.clear();world.supplyBots.push_back({1,0});
     auto& bot=world.supplyBots.front();bot.course={hoi5::BotCourse::defense,0};
     world.profiles[1].budget=1e9;for(auto [key,price]:hoi5::TRADE_BASE_PRICES)world.stockpiles[1][key]=1e9;

@@ -42,7 +42,7 @@ inline const Recipe recipes[] = {
     {finished, industry, "machinery", "", 2800, {{"steel",0.9}, {"copper_wire",0.25}, {"chemicals",0.2}}, {{"machinery",1.0}}, "machinery"},
     {finished, industry, "vehicles", "", 1700, {{"steel",0.8}, {"machinery",0.45}, {"refined_fuel",0.2}}, {{"vehicles",1.0}}, "vehicles"},
     {finished, industry, "electronics", "", 1600, {{"copper_wire",0.65}, {"rare_earth_metals",0.12}, {"chemicals",0.25}}, {{"electronics",1.0}}, "electronics"},
-    {semiFinished, industry, "chemicals", "materials2", 900, {{"chemicals",0.9},{"graphite",0.45},{"steel",0.35}}, {{"composite_materials",1.}}, "composite_materials"},
+    {semiFinished, industry, "chemicals", "materials2", 900, {{"chemicals",0.9},{"graphite",0.45},{"steel",0.35},{"apatite",0.15},{"bauxite",0.30},{"alloying_additives",0.12},{"nickel",0.08},{"zinc",0.06}}, {{"composite_materials",1.}}, "composite_materials"},
     {semiFinished, industry, "electronics", "electronics2", 500, {{"electronics",1.3},{"rare_earth_metals",0.30},{"silver",0.10},{"quartz",0.25}}, {{"advanced_electronics",1.}}, "advanced_electronics"},
     {semiFinished, industry, "electronics", "electronics3", 150, {{"advanced_electronics",2.0},{"rare_earth_metals",0.60},{"gold",0.08},{"quartz",0.4}}, {{"high_speed_electronics",1.}}, "high_speed_electronics"},
     {finished, industry, "construction_materials", "", 4400, {{"steel",0.12}, {"chemicals",0.06}, {"quartz",0.18}}, {{"construction_goods",1.0}}, "construction_goods"},

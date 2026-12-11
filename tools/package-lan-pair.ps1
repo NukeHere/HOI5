@@ -23,6 +23,8 @@ New-Item -ItemType Directory -Path $scratch | Out-Null
 $files = foreach ($name in 'HOI5.exe', 'libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll', 'reference-map.txt') {
     Get-Item -LiteralPath (Join-Path $source $name)
 }
+$codecLicense = Join-Path $source 'LZ4-LICENSE.txt'
+if (Test-Path -LiteralPath $codecLicense -PathType Leaf) { $files += Get-Item -LiteralPath $codecLicense }
 $files += @(foreach ($folder in 'assets', 'data', 'music', 'visual-assets', 'visual-shaders') {
     Get-ChildItem -LiteralPath (Join-Path $source $folder) -File -Recurse
 })

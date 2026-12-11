@@ -70,18 +70,51 @@ void AirRenderer::prepare(sf::Vector2u size,const sf::View& camera,double second
     std::map<std::pair<int,int>,std::array<int,2>> spatialDensity;
     for(const auto& [id,record]:state.history.records){const auto pose=flightPose(record.flight,seconds);if(!pose.visible)continue;
         const auto visiblePosition=world(pose.position);if(visiblePosition.x<viewLow.x-64||visiblePosition.x>viewHigh.x+64||visiblePosition.y<viewLow.y-64||visiblePosition.y>viewHigh.y+64)continue;
-        const bool rotary=record.flight.helicopter;const auto cell=hexAt(pose.position);auto& visible=spatialDensity[{cell.q,cell.r}][rotary?1:0];if(visible>=(rotary?1:2))continue;++visible;
+        const bool rotary=record.flight.helicopter,falling=record.flight.falling;
+        const auto cell=hexAt(pose.position);
+        auto& visible=spatialDensity[{cell.q,cell.r}][rotary?1:0];
+        if(!falling && visible>=(rotary?2:3))continue;
+        if(!falling)++visible;
         const float span=rotary?28.f:45.f;
         sf::Sprite sprite(rotary?state.helicopter:state.aircraft);const float pixels=float(sprite.getTexture().getSize().x);sprite.setOrigin({pixels*.5f,pixels*.5f});sprite.setScale({float(span*scale/pixels),float(span*scale/pixels)});
         sprite.setRotation(sf::radians(float(std::atan2(-pose.forward.y,pose.forward.x)+std::numbers::pi/2)));
         const auto position=world(pose.position);
-        if(lighting){
+        if(lighting && !falling){
             sprite.setColor({0,0,0,31});const sf::Vector2f shadow{float(std::cos(sunAngle)*(rotary?8:14)*scale),float(std::sin(sunAngle)*(rotary?8:14)*scale)};
             sprite.setPosition(position+shadow);state.planes.draw(sprite,sf::BlendAdd);
             sprite.setPosition(position+shadow+sf::Vector2f{float(-1.2*scale),float(1.2*scale)});state.planes.draw(sprite,sf::BlendAdd);
         }
-        sprite.setColor(sf::Color::White);sprite.setPosition(position);state.planes.draw(sprite);
-        if(rotary){const auto hub=world({pose.position.x+pose.forward.x*2.4,pose.position.y+pose.forward.y*2.4});const float r=float(18*scale);
+        const auto& paint=record.flight.paint;
+        sprite.setColor({paint[0],paint[1],paint[2]});
+        sprite.setPosition(position);
+        if(falling) {
+            for(int i=14;i>=0;--i) {
+                const double sample=seconds-i*.045;
+                const auto trail=flightPose(record.flight,sample);
+                if(!trail.visible)continue;
+                const float radius=float(scale)*(2.2f+i*.65f);
+                sf::CircleShape particle(radius,12);
+                particle.setOrigin({radius,radius});
+                particle.setPosition(world(trail.position)+sf::Vector2f{float(std::sin(i*2.7+sample*8)*i*.32*scale),-float(i*.5*scale)});
+                particle.setFillColor(i>2?sf::Color(47,39,39,static_cast<unsigned char>(170-i*7)):
+                    sf::Color(255,static_cast<unsigned char>(195-i*42),32,232));
+                state.planes.draw(particle);
+            }
+        }
+        state.planes.draw(sprite);
+        if(falling) {
+            const auto plume=world({pose.position.x-pose.forward.x*9,pose.position.y-pose.forward.y*9});
+            const float size=float(scale)*(3.1f+.7f*std::sin(float(seconds*25)));
+            sf::CircleShape flame(size,9);
+            flame.setOrigin({size,size});
+            flame.setPosition(plume);
+            flame.setFillColor({255,127,36,240});
+            state.planes.draw(flame);
+            flame.setScale({.48f,.48f});
+            flame.setFillColor({255,228,98,250});
+            state.planes.draw(flame);
+        }
+        if(rotary && !falling){const auto hub=world({pose.position.x+pose.forward.x*2.4,pose.position.y+pose.forward.y*2.4});const float r=float(18*scale);
             sf::CircleShape disc(r,40);disc.setOrigin({r,r});disc.setPosition(hub);disc.setFillColor({192,207,192,9});disc.setOutlineColor({203,215,203,22});disc.setOutlineThickness(float(.45*scale));state.planes.draw(disc);
             for(int blade=0;blade<2;++blade){sf::RectangleShape rotor({float(1.05*scale),r*2});rotor.setOrigin({float(.525*scale),r});rotor.setPosition(hub);rotor.setRotation(sf::radians(float(seconds*32+blade*std::numbers::pi/2)));rotor.setFillColor({220,230,216,40});state.planes.draw(rotor);}
         }

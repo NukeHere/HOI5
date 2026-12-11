@@ -34,22 +34,37 @@
         std::vector<std::pair<double,hoi5::StrategicOrder>> candidates;
         std::vector<std::pair<double,int>> targets;
         hoi5::AirWing probe{owner,capitals[owner],5,1};
-        probe.targetPriorities={"supply_infrastructure","industry","bases","air_defense","missile_launcher","enemy_units"};
+        probe.targetPriorities={"supply_infrastructure","industry","bases","air_defense","missile_launcher"};
+        std::vector<std::array<double,hoi5::buildingCount>> visibleAreas(profiles.size());
+        for(const auto& tile:tiles)if(tile.owner>=0 && diplomacy.hostile(owner,tile.owner))
+            for(int kind=0;kind<hoi5::buildingCount;++kind)visibleAreas[tile.owner][kind]+=tile.buildings[kind].area*tile.buildings[kind].health;
         for(int tile=0;tile<int(tiles.size());++tile) {
             if(tiles[tile].owner<0 || !diplomacy.hostile(owner,tiles[tile].owner)) continue;
             const auto [score,object]=strategicTileScore(probe,tile,true);
-            (void)object;
-            if(score>0.) targets.emplace_back(score,tile);
+            if(score>0.) {
+                double bottleneck=1.;
+                if(object>=0 && object<hoi5::buildingCount) {
+                    const auto& b=tiles[tile].buildings[object];
+                    const double share=b.area*b.health/std::max(.001,visibleAreas[tiles[tile].owner][object]);
+                    bottleneck+=share*(object==hoi5::supplyDepot || object==hoi5::refinery || object==hoi5::oilGasRig || object==hoi5::mine?4.:2.);
+                }
+                targets.emplace_back(score*bottleneck,tile);
+            } else {
+                // A strategic missile takes time to arrive. Moving formations
+                // are poor substitutes for infrastructure that will still exist.
+                double engaged=0.;for(const auto& unit:divisions)if(unit.battle==tile && unit.combat.strength>0 && diplomacy.hostile(owner,unit.owner))engaged+=1.;
+                if(engaged>0.)targets.emplace_back(engaged*.25,tile);
+            }
         }
         std::ranges::sort(targets,[](const auto& a,const auto& b) {
             return a.first!=b.first?a.first>b.first:a.second<b.second;
         });
-        if(targets.size()>8) targets.resize(8);
         if(targets.empty()) return;
         const auto consider=[&](hoi5::StrategicOrder order) {
             order.nuclear=nuclear && order.weapon!=7;
             const auto& weapon=hoi5::munitions[order.weapon];
             if(hoi5::value(stockpiles[owner],weapon.key)<1.) return;
+            int reachable=0;
             for(const auto& [score,target]:targets) {
                 const int distance=hoi5::airHexDistance(order.origin,target,size);
                 if(distance<weapon.minRange || distance>weapon.maxRange) continue;
@@ -67,6 +82,7 @@
                 const double adjusted=score*weapon.accuracy*weapon.warhead/
                     ((1.+distance*.02)*std::max(1.,market.price(weapon.key)));
                 candidates.emplace_back(adjusted,order);
+                if(++reachable>=8)break; // Eight per platform/range, not eight for the entire world.
             }
         };
         std::vector<std::pair<double,int>> launchSites;
@@ -300,6 +316,8 @@
     bool strategicImpact(hoi5::StrategicStrike& strike,hoi5::AirSalvo& salvo) {
         const auto scatter=hoi5::strategicImpactOffset(strike.id,salvo.visualSeed,salvo.target,campaignSeed);
         const sf::Vector2f impactOffset{float(scatter[0]/38.),float(-scatter[1]/38.)};
+        const auto* flight=matchingProjectileVisual(salvo,impactOffset);
+        const double visualDelay=flight?std::max(0.,flight->start+flight->duration-airVisualSeconds):0.;
         struct Snapshot {double buildings{},civilians{};int soldiers{};};
         const auto inside=[&](int tile) {return hoi5::airHexDistance(tile,salvo.target,size)<=(strike.order.nuclear?1:0);};
         const auto measure=[&] {
@@ -347,14 +365,14 @@
             for(auto& profile:profiles)profile.population=0.;
             for(const auto& tile:tiles)if(tile.owner>=0)profiles[tile.owner].population+=tile.population;
             demographicEconomyDirty=changed=true;
-            addAirVisual(salvo.owner,salvo.target,salvo.target,5,true,false,2,impactOffset);
+            addAirVisual(salvo.owner,salvo.target,salvo.target,5,true,false,2,impactOffset,visualDelay);
         } else {
             salvo.targetObject=strategicObject(strike.order,salvo.target);
-            if(!salvo.targetObject.empty())resolveAirImpact(salvo,changed,true,impactOffset);
-            else addAirVisual(salvo.owner,salvo.target,salvo.target,5,true,false,3,impactOffset);
+            if(!salvo.targetObject.empty())resolveAirImpact(salvo,changed,true,impactOffset,-1,visualDelay);
+            else addAirVisual(salvo.owner,salvo.target,salvo.target,5,true,false,3,impactOffset,visualDelay);
         }
         // A missile still reaches the ground when its damage roll misses.
-        if(visualState.nextId==firstEffect)addAirVisual(salvo.owner,salvo.target,salvo.target,5,true,false,3,impactOffset);
+        if(visualState.nextId==firstEffect)addAirVisual(salvo.owner,salvo.target,salvo.target,5,true,false,3,impactOffset,visualDelay);
         const auto after=measure();
         double survivingBatteries=0.;for(const auto& b:strategic.batteries)if(inside(b.tile))survivingBatteries+=b.health;
         strike.buildingDamage+=std::max(0.,before.buildings-after.buildings);
@@ -456,12 +474,23 @@
                 }
                 if(strike.launched<=0){endStrategicStrike(strike,"Носителей для пуска не осталось");continue;}
                 const auto* weapon=&hoi5::munitions[order.weapon];
+                std::map<int,int> visibleAt;
                 for(int i=0;i<strike.launched;++i) {
                     const int target=order.targets[i%order.targets.size()];
                     const double distance=hoi5::airHexDistance(order.origin,target,size);
                     hoi5::AirSalvo salvo{order.owner,order.origin,target,order.origin,1,weapon,distance,distance,
                         hoi5::weaponInterceptability(*weapon,distance),true,-1};
-                    salvo.sourceAircraft=strike.aircraftType;salvo.visualSeed=unsigned(i+1);strike.projectiles.push_back(std::move(salvo));
+                    salvo.sourceAircraft=strike.aircraftType;
+                    salvo.visualSeed=unsigned(i+1);
+                    const int visible=visibleAt[target]++;
+                    if(visible<3) {
+                        const auto scatter=hoi5::strategicImpactOffset(strike.id,salvo.visualSeed,target,campaignSeed);
+                        const auto art=hoi5::visual::projectileArt(weapon->type);
+                        queueProjectileVisual(salvo.owner,salvo.origin,target,art,visible*.085,
+                            float(std::clamp(.65+.16*distance,.75,2.7)),
+                            {float(scatter[0]/38.),float(-scatter[1]/38.)});
+                    }
+                    strike.projectiles.push_back(std::move(salvo));
                 }
                 strike.payloadHeld=false;strike.phase=hoi5::StrikePhase::missiles;continue;
             }
@@ -478,7 +507,12 @@
                         salvo.current=hoi5::airTileBetween(salvo.origin,salvo.target,size,1-salvo.remaining/salvo.distance);
                         resolveGroundSalvoDefense(salvo);if(salvo.count>0)launchFighterInterceptors(salvo);
                     }
-                    if(salvo.count<=0){++strike.intercepted;return true;}
+                    if(salvo.count<=0){
+                        const auto scatter=hoi5::strategicImpactOffset(strike.id,salvo.visualSeed,salvo.target,campaignSeed);
+                        discardProjectileVisual(salvo,{float(scatter[0]/38.),float(-scatter[1]/38.)});
+                        ++strike.intercepted;
+                        return true;
+                    }
                     if(salvo.remaining>0 || !salvo.inbound.empty())return false;
                     ++strike.arrived;changed|=strategicImpact(strike,salvo);return true;
                 });

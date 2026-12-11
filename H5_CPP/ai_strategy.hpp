@@ -148,7 +148,10 @@ struct StrategicCampaign {
         while(events.size()>8192)events.pop_front();
     }
 };
-struct StrategicCandidate {StrategicKind kind;int target=-1,region=-1,partner=-1;double score{};};
+struct StrategicCandidate {
+    StrategicKind kind;int target=-1,region=-1,partner=-1;double score{};
+    double baseScore{},scarcityCost{},militaryRisk{},relationCost{};
+};
 struct StrategyDebugLine {std::string text;int state=0;};
 inline double strategicUtility(double benefit,double fit,double memory,double urgency,double cost,double risk,double consequences,double dependency) {
     return benefit+fit+memory+urgency-cost-risk-consequences-dependency;

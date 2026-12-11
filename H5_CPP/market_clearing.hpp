@@ -156,28 +156,55 @@ inline MarketPlan clearMarket(std::span<const MarketOrder> orders, const MarketR
         if(remaining!=externalRemaining.end())remaining->second-=filled;
         return filled;
     };
+    const auto actionable=[&](std::size_t index) {
+        const auto& order=orders[index];
+        if(!rules.externalAccess(order.country))return 0.;
+        if(!order.buy)return std::min(plan.remaining[index],stocks[{order.country,order.resource}]);
+        const double price=rules.externalPrice(order.resource,true,order.country);
+        if(price<=0. || !std::isfinite(price))return 0.;
+        const double credit=rules.credit?rules.credit(order.country,order.resource):0.;
+        return std::max(0.,std::min({plan.remaining[index],storage[{order.country,rules.bucket(order.resource)}],
+            (wallets[order.country]+credit)/price}));
+    };
     for(auto& [resource,sides]:resources) {
         const auto compare = [&](auto a, auto b) { return rank[orders[a].country] < rank[orders[b].country]; };
         std::stable_sort(sides.sells.begin(),sides.sells.end(),compare);
         std::stable_sort(sides.buys.begin(),sides.buys.end(),compare);
-        double demand=quota(rules.externalDemand,resource);
-        const double supply=quota(rules.externalSupply,resource);
-        const auto buyable=[&](std::size_t buyer) {
-            const int country=orders[buyer].country;
-            if(!rules.externalAccess(country))return 0.;
-            const double price=rules.externalPrice(resource,true,country);
-            if(price<=0 || !std::isfinite(price))return 0.;
-            const double credit=rules.credit?rules.credit(country,resource):0.;
-            double need=std::min({plan.remaining[buyer],storage[{country,rules.bucket(resource)}],(wallets[country]+credit)/price});
-            if(auto cap=externalRemaining.find({country,true});cap!=externalRemaining.end())
-                need=std::min(need,cap->second);
-            return std::max(0.,need);
-        };
-        double needed=0.;
-        for(auto buyer:sides.buys)needed+=buyable(buyer);
-        const double share=needed>0.?std::min(1.,supply/needed):0.;
-        for(auto buyer:sides.buys)externalFill(buyer,buyable(buyer)*share);
-        for(auto seller:sides.sells)demand-=externalFill(seller,demand);
+    }
+    std::array<Stockpile,2> quotas{rules.externalDemand,rules.externalSupply};
+    std::vector<double> proposed(orders.size());
+    // Allocate each country's shared limit across its eligible goods before filling them.
+    // Later passes reassign capacity freed by shared resource quotas, stock, cash or storage.
+    for(int pass=0;pass<4;++pass) {
+        std::fill(proposed.begin(),proposed.end(),0.);
+        std::map<std::pair<int,bool>,double> countryTotals;
+        for(std::size_t i=0;i<orders.size();++i) {
+            const auto& order=orders[i];
+            if(quota(quotas[order.buy],order.resource)>1e-9)proposed[i]=actionable(i);
+            countryTotals[{order.country,order.buy}]+=proposed[i];
+        }
+        for(std::size_t i=0;i<orders.size();++i) {
+            const auto& order=orders[i];
+            const auto key=std::pair{order.country,order.buy};
+            const auto cap=externalRemaining.find(key);
+            if(cap!=externalRemaining.end() && countryTotals[key]>cap->second)
+                proposed[i]*=std::max(0.,cap->second)/countryTotals[key];
+        }
+        double filled=0.;
+        for(const auto& [resource,sides]:resources)for(const bool buy:{false,true}) {
+            const auto& indices=buy?sides.buys:sides.sells;
+            auto& available=quotas[buy][resource];
+            double demand=0.;
+            for(auto i:indices)demand+=proposed[i];
+            if(demand<=1e-9 || available<=1e-9)continue;
+            const double share=std::min(1.,available/demand);
+            for(auto i:indices) {
+                const double amount=externalFill(i,proposed[i]*share);
+                available-=amount;
+                filled+=amount;
+            }
+        }
+        if(filled<=1e-6)break;
     }
     return plan;
 }

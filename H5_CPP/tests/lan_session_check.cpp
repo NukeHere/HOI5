@@ -90,6 +90,13 @@ int main(int argc,char** argv) try {
     guest.close();
     waitFor(host,guest,[&]{return host.lobby.players[4].empty();});
     require(client.country()==9,"Unrelated departure reset an assigned country");
+    require(host.removeBot(4),"Could not remove a bot from a saved lobby");
+    waitFor(host,client,[&]{return client.lobby.disabledBots[4];});
+    require(client.lobby.capitals[4]==64 && client.country()==9,"Bot removal changed saved country IDs");
+    require(client.addBot(0,4)==-1 && host.addBot(0,4)==4,"Could not restore a saved bot as the host");
+    waitFor(host,client,[&]{return !client.lobby.disabledBots[4];});
+    require(client.lobby.capitals[4]==64 && client.country()==9,"Restoring the bot changed saved country IDs");
+    require(host.addBot(0,4)==-1,"Restoring twice created a duplicate bot");
     loaded.started = true;
     require(host.setLobby(loaded),"Could not start game");
     std::vector<std::string> groups{std::string(200000,'a'), std::string(75000,'b')};
@@ -110,6 +117,7 @@ int main(int argc,char** argv) try {
     waitFor(host,client,[&]{return (snapshot=client.takeSnapshot())!=nullptr;});
     require(snapshot->groups==groups,"Targeted repair differs");
     require(!host.assign(9,0),"Country changed after game start");
+    require(host.addBot(30)==-1,"Bot was added after game start");
     client.reconnect();
     waitFor(host,client,[&]{return client.connected() && (snapshot=client.takeSnapshot())!=nullptr;});
     require(client.country()==9 && snapshot->groups==groups,"Reconnect lost saved country or current state");
@@ -129,9 +137,59 @@ int main(int argc,char** argv) try {
     wrongBuild.join(endpoint,"Иной");
     waitFor(host,wrongBuild,[&]{return wrongBuild.canReconnect();});
     require(wrongBuild.status=="Версии игры различаются","Build mismatch was not reported");
+
+    Connection earlyHeartbeat;
+    require(earlyHeartbeat.socket.connect(endpoint.ip,endpoint.port,sf::seconds(2))==sf::Socket::Status::Done,
+        "Could not connect version mismatch test socket");
+    earlyHeartbeat.socket.setBlocking(false);
+    sf::Packet hello;
+    hello << protocol << std::string("incompatible") << std::uint64_t{0} << std::uint64_t{0} << std::string("Guest");
+    require(earlyHeartbeat.send(Message::hello,hello) && earlyHeartbeat.send(Message::ping),
+        "Could not queue version check and heartbeat");
+    const auto deadline=Clock::now()+2s;
+    while(!earlyHeartbeat.idle() && Clock::now()<deadline) {
+        require(earlyHeartbeat.pump([](auto,auto&){return true;}),"Version check socket closed before handshake");
+    }
+    require(earlyHeartbeat.idle(),"Version check and heartbeat did not reach TCP");
+    std::string rejection;
+    while(rejection.empty() && Clock::now()<deadline) {
+        host.pump();
+        if(!earlyHeartbeat.pump([&](Message message,sf::Packet& packet) {
+            return message==Message::ping || (message==Message::denied && bool(packet>>rejection) && packet.endOfPacket());
+        })) break;
+        std::this_thread::sleep_for(2ms);
+    }
+    require(rejection=="Версии игры различаются","Early heartbeat swallowed the version mismatch");
+
     host.close();
     waitFor(host,restarted,[&]{return restarted.canReconnect();});
     require(restarted.notification()=="Связь с хостом потеряна","Host disconnect was not reported");
+
+    Session smallerHost("lan-test",port), guestAfterRemoval("lan-test",port);
+    require(smallerHost.host("Хост",lobby,sf::Socket::AnyPort),"Could not host a new lobby");
+    guestAfterRemoval.join({sf::IpAddress::LocalHost,smallerHost.address()->port},"Гость");
+    waitFor(smallerHost,guestAfterRemoval,[&]{return guestAfterRemoval.country()==1;});
+    require(smallerHost.assign(1,3) && smallerHost.removeBot(2),"Could not remove a new lobby bot");
+    waitFor(smallerHost,guestAfterRemoval,[&]{return guestAfterRemoval.country()==2;});
+    require(guestAfterRemoval.lobby.count==lobby.count-1 && guestAfterRemoval.lobby.slots[2]==3,
+        "Bot removal moved the guest's spawn");
+    const int added=smallerHost.addBot(lobby.count);
+    require(added==lobby.count-1,"Could not add a bot to the empty spawn");
+    waitFor(smallerHost,guestAfterRemoval,[&]{return guestAfterRemoval.lobby.count==lobby.count;});
+    require(guestAfterRemoval.country()==2 && guestAfterRemoval.lobby.slots[2]==3 &&
+        guestAfterRemoval.lobby.slots[added]==2 && guestAfterRemoval.lobby.players[added].empty() &&
+        guestAfterRemoval.lobby.levels[added]==-1 && guestAfterRemoval.lobby.teams[added]==0,
+        "Adding a bot did not preserve the guest's spawn or initialize the bot");
+    require(smallerHost.addBot(lobby.count)==-1,"Bot was added beyond the map's capacity");
+    const auto revoked=guestAfterRemoval.resume;
+    require(revoked.has_value(),"Guest had no seat token");
+    require(smallerHost.replaceWithBot(2),"Could not kick a guest");
+    waitFor(smallerHost,guestAfterRemoval,[&]{return guestAfterRemoval.canReconnect();});
+    require(guestAfterRemoval.status=="Хост удалил вас из лобби" && !guestAfterRemoval.resume,
+        "Kicked client did not receive the reason or kept its token");
+    guestAfterRemoval.join(revoked->address,revoked->nickname,&*revoked);
+    waitFor(smallerHost,guestAfterRemoval,[&]{return guestAfterRemoval.removedFromLobby;});
+    require(!guestAfterRemoval.connected(),"Removed seat token could still enter the lobby");
     std::cout << "LAN discovery, ownership, snapshot delta and repair passed\n";
     return 0;
 } catch (const std::exception& error) {

@@ -118,9 +118,11 @@ int main() {
     Production maintenance;
     maintenance[upkeep].inputs={{"construction_goods",1000.},{"chemicals",1000.},{"consumer_goods",1000.}};
     const auto recovery=demandProductionPlan(60.,maintenance,{},{});
-    double recoveryPower=0.,constructionFlow=0.;
-    for(auto line:recovery) {recoveryPower+=line.power;if(line.recipe=="construction_goods") constructionFlow+=line.power*44.;}
-    check(recoveryPower<=60.+1e-7 && constructionFlow>1000.,"scarce power preserves material surplus for rebuilding");
+    double recoveryPower=0.,constructionFlow=0.,recoveryHouseholds=0.;
+    for(auto line:recovery) {recoveryPower+=line.power;if(line.recipe=="construction_goods") constructionFlow+=line.power*44.;
+        if(line.recipe=="consumer_goods")recoveryHouseholds+=line.power*34.;}
+    check(recoveryPower<=60.+1e-7 && constructionFlow>0. && recoveryHouseholds>300.,
+          "scarce power shares construction recovery with households instead of starving them");
     Production civilians;
     civilians[upkeep].inputs["consumer_goods"]=1000.;
     const auto competingArmy=demandProductionPlan(60.,civilians,{{"tank",1e9}},{});
@@ -152,7 +154,7 @@ int main() {
         double total=0.;
         for(const auto& [key,amount]:stocks[0])total+=amount;
         check(value(exchange.externalSupply,"advanced_electronics")>0 &&
-            value(exchange.externalSupply,"advanced_electronics")<=40. &&
+            value(exchange.externalSupply,"advanced_electronics")<=40.*Market::externalTradeFactor(hour)+1e-8 &&
             value(exchange.externalSupply,"high_speed_electronics")==0. &&
             value(exchange.externalSupply,"composite_materials")==0.,"External advanced material limits");
         check(value(exchange.externalSupply,"consumer_goods")>0.,
@@ -162,13 +164,14 @@ int main() {
         return total;
     };
     const double quota=external(0,1.);
-    check(close(quota,Market::startingExternalCapacity(1.)*Market::weeklyFraction) &&
-        close(quota,external(0,25.)) && close(.875*quota,external(365*24,25.)) &&
-        close(.75*quota,external(2*365*24,25.)) && close(.625*quota,external(3*365*24,25.)) &&
-        close(.50*quota,external(4*365*24,25.)) && close(.50*quota,external(9*365*24,25.)),"External limits scale with development or decay incorrectly");
-    check(close(Market::externalResourceFactor("oil",4*365*24),.50) &&
-        close(Market::externalResourceFactor("refined_fuel",4*365*24),.50) &&
-        close(Market::externalResourceFactor("tank",4*365*24),.50),"External market categories");
+    const double developed=external(0,25.);
+    check(quota>0. && developed>quota,"Logistics development must increase saturated external trade");
+    const double oneYear=external(365*24,25.),twoYears=external(2*365*24,25.),nineYears=external(9*365*24,25.);
+    check(developed<oneYear && oneYear<twoYears && twoYears<nineYears,
+        "Time factor must gradually expand saturated external trade");
+    check(close(Market::externalResourceFactor("oil",4*365*24),std::pow(1.05,4)) &&
+        close(Market::externalResourceFactor("refined_fuel",4*365*24),std::pow(1.05,4)) &&
+        close(Market::externalResourceFactor("tank",4*365*24),std::pow(1.05,4)),"External market categories");
     auto domestic=[&](int hour) {
         auto infrastructure=tiles;
         infrastructure.push_back(infrastructure.front());

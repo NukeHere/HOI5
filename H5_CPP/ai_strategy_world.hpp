@@ -72,7 +72,8 @@
 
     void observeControlledStrategicHistory() {
         ensureStrategicBrains();
-        updateStrategicCooperation(controlledCountry);
+        for (int owner=0;owner<int(profiles.size());++owner)
+            if (humanProduction(owner)) updateStrategicCooperation(owner);
         const int owner=controlledCountry;
         if(owner<0 || owner>=int(profiles.size()))return;
         auto& brain=strategyCampaign.brains[owner];
@@ -90,7 +91,7 @@
         if(observedHours>0)for(const auto& [flow,amount]:flows) {
             const auto [kind,key,partner]=flow;
             if(kind==hoi5::FlowKind::import && partner>=0 && hoi5::value(requirements,key)>0)
-                dependencies[partner]=std::max(dependencies[partner],amount/std::max(1.,hoi5::value(requirements,key)));
+                dependencies[partner]=std::max(dependencies[partner],std::clamp(amount/std::max(1.,hoi5::value(requirements,key)),0.,1.));
         }
         for(int other=0;other<int(profiles.size());++other) {
             if(other==owner)continue;
@@ -167,12 +168,13 @@
         using S=hoi5::CooperationSignal;using T=hoi5::StrategicTrait;
         for(auto& agreement:strategyCampaign.agreements) {
             if(agreement.ended || (agreement.proposer!=owner && agreement.partner!=owner))continue;
-            if(agreement.accepted && agreement.target==controlledCountry && owner!=controlledCountry && !diplomacy.hostile(owner,controlledCountry)) {
+            if(agreement.accepted && humanProduction(agreement.target) && !humanProduction(owner) &&
+                !diplomacy.hostile(owner,agreement.target)) {
                 const bool hadTrade=owner==agreement.proposer?agreement.proposerHadTargetTrade:agreement.partnerHadTargetTrade;
                 const auto& ownBrain=strategyCampaign.brains[owner];
-                const auto playerMemory=ownBrain.memories.find(controlledCountry);
+                const auto playerMemory=ownBrain.memories.find(agreement.target);
                 const bool reconsider=ownBrain.personality[T::loyalty]<.65 || (playerMemory!=ownBrain.memories.end() && playerMemory->second.dependency>.3);
-                if(reconsider && !hadTrade && diplomacy.relation(owner,controlledCountry).treaties.contains(hoi5::ForeignAction::trade)) {
+                if(reconsider && !hadTrade && diplomacy.relation(owner,agreement.target).treaties.contains(hoi5::ForeignAction::trade)) {
                     agreement.ended=true;agreement.signal=S::withdrawal;
                     agreement.brokenBy=owner;
                     awardStrategicAchievement(10);
@@ -186,7 +188,7 @@
                 agreement.ended=true;agreement.signal=S::withdrawal;continue;
             }
             if(owner==agreement.partner && !agreement.accepted) {
-                if(owner==controlledCountry)continue;
+                if(humanProduction(owner))continue;
                 const auto& brain=strategyCampaign.brains[owner];
                 const bool interests=sharedStrategicThreat(owner,agreement.proposer);
                 if(!interests || profiles[owner].budget<0 || brain.personality[T::cooperation]<.25) {
@@ -210,7 +212,7 @@
                 // Each country independently validates its own treaty and war rules.
                 const auto& plan=strategyCampaign.brains[owner].plan;
                 const bool frontline=agreement.role==hoi5::CooperationRole::front || agreement.role==hoi5::CooperationRole::secondFront;
-                if(owner!=controlledCountry && ((plan.active() && plan.target==agreement.target &&
+                if(!humanProduction(owner) && ((plan.active() && plan.target==agreement.target &&
                     (plan.kind==hoi5::StrategicKind::commonWindow || plan.kind==hoi5::StrategicKind::twoFronts)) ||
                     (owner==agreement.partner && frontline && !botAtWar(owner)))) {
                     const auto bot=std::ranges::find(supplyBots,owner,&hoi5::BotSupplyState::owner);
@@ -338,12 +340,86 @@
         }
     }
 
+    // Motives use their own persisted event namespace (200/201 are strikes/aid):
+    // 2000..2006 war entry, 2010..2016 preparation; amount is detail+1.
+    void recordBotWarMotive(int owner,int target,bool preparing,int cause=-1,int detail=-1) {
+        ensureStrategicBrains();if(owner<0 || target<0 || owner>=int(profiles.size()) || target>=int(profiles.size()))return;
+        int strategy=int(strategyCampaign.brains[owner].plan.kind);
+        if(cause<0 && !preparing)for(auto it=strategyCampaign.events.rbegin();it!=strategyCampaign.events.rend();++it)
+            if(it->owner==owner && it->target==target && it->kind>=2010 && it->kind<=2016 && botHours-it->hour<=8760) {
+                cause=it->kind-2010;detail=int(it->amount)-1;strategy=it->plan;break;
+            }
+        const auto bot=std::ranges::find(supplyBots,owner,&hoi5::BotSupplyState::owner);
+        if(cause<0 && bot!=supplyBots.end() && bot->sovereignEnemy==target) {cause=1;detail=bot->sovereignDeposit;}
+        if(cause<0)for(const auto& agreement:strategyCampaign.agreements)if(agreement.accepted && !agreement.ended &&
+            agreement.target==target && (agreement.proposer==owner || agreement.partner==owner)) {
+                cause=6;detail=agreement.proposer==owner?agreement.partner:agreement.proposer;break;
+            }
+        if(cause<0)cause=strategyCampaign.brains[owner].plan.active() && strategyCampaign.brains[owner].plan.target==target?0:
+            bot!=supplyBots.end() && bot->course.first==hoi5::BotCourse::defense?4:5;
+        strategyCampaign.record({botHours,owner,target,strategy,(preparing?2010:2000)+cause,hoi5::StrategicReason::selected,double(detail+1)});
+    }
+    std::vector<std::string> botWarReasonLines(int owner) const {
+        std::vector<std::string> rows;std::set<int> seen;
+        const auto name=[&](int id){return id>=0 && id<int(countryNames.size())?std::string(countryNames[id]):std::string("неизвестно");};
+        if(!botAtWar(owner))for(const auto& [pair,ready]:diplomacy.goals)
+            if(pair.second==owner && diplomacy.day<=ready+180)
+                rows.push_back("Подготовка обороны против "+name(pair.first)+": эта страна оправдывает цель войны против нас; запасы, набор, снабжение и прикрытие готовятся до объявления войны.");
+        for(auto it=strategyCampaign.events.rbegin();it!=strategyCampaign.events.rend();++it) {
+            if(it->owner!=owner || !((it->kind>=2000 && it->kind<=2006) || (it->kind>=2010 && it->kind<=2016) || it->kind==2021) || !seen.insert(it->target).second)continue;
+            const int cause=it->kind%10,detail=int(it->amount)-1;
+            std::string why;
+            if(cause==0)why="собственная стратегия: "+std::string(hoi5::strategicNames[std::clamp(it->plan,0,int(hoi5::strategicNames.size())-1)]);
+            else if(cause==1) {
+                why="борьба за ресурсное месторождение, гекс "+std::to_string(detail);
+                if(detail>=0 && detail<int(tiles.size()))for(const auto& deposit:tiles[detail].deposits)why+="; "+std::string(resourceDisplayName(deposit.resource));
+            } else if(cause==2)why="принят призыв союзника "+name(detail);
+            else if(cause==3)why="добровольная помощь союзнику "+name(detail);
+            else if(cause==4)why="ответ на военную угрозу / защита государства";
+            else if(cause==6)why="совместная операция с "+name(detail);
+            else why="собственная военная инициатива по оценке угроз и соотношения сил";
+            rows.push_back(std::string(it->kind==2021?"Отменена ресурсная подготовка":it->kind>=2010?"Причина подготовки":"Причина вступления в войну")+" против "+name(it->target)+": "+why+". Зафиксировано на часу "+std::to_string(it->hour)+".");
+        }
+        const auto bot=std::ranges::find(supplyBots,owner,&hoi5::BotSupplyState::owner);
+        if(bot!=supplyBots.end()) {
+            if(bot->course.first==hoi5::BotCourse::warPreparation && bot->course.second>=0 && !seen.contains(bot->course.second))
+                rows.push_back("Текущее намерение против "+name(bot->course.second)+": "+
+                    (bot->sovereignEnemy==bot->course.second?std::string("обеспечить сырьё для экономики и выбранных технологий/чертежей"):
+                    "собственная подготовка: "+std::string(hoi5::strategicNames[int(strategyCampaign.brains[owner].plan.kind)]))+"; цель войны ещё не объявлена.");
+            if(bot->sovereignDeposit>=0 && bot->sovereignDeposit<int(tiles.size())) {
+                rows.push_back("Ресурсная цель сейчас: гекс "+std::to_string(bot->sovereignDeposit)+"; владелец "+name(tiles[bot->sovereignDeposit].owner)+"; следующий нейтральный гекс "+std::to_string(bot->sovereignClaim)+".");
+                for(auto [key,amount]:bot->sovereignNeeds)rows.push_back("Не хватает собственной добычи: "+std::string(resourceDisplayName(key))+" · "+std::to_string(int(std::ceil(amount)))+"/мес.");
+                rows.push_back("Отмена ресурсной подготовки: ресурсная цель исчезла/сменилась, появился достаточный поставщик либо месторождение стало своим/союзным. Начало подготовки требует казны свыше 5 млн, поддержки войны от 40% и допустимого соотношения сил с коалицией.");
+            }
+            const std::function<std::string(std::string_view,int)> chain=[&](std::string_view key,int depth) {
+                std::string text(resourceDisplayName(key));
+                if(depth>0)if(const auto* recipe=hoi5::productionRecipe(key)) {
+                    text+=" ← (";bool first=true;
+                    for(auto [input,amount]:recipe->inputs){if(!first)text+=", ";first=false;text+=chain(input,depth-1);}
+                    text+=")";
+                }
+                return text;
+            };
+            for(auto [key,amount]:botTechnologyMaterials(owner))if(amount>0)rows.push_back("Материалы текущего плана армии/чертежей: "+chain(key,4)+"; цель "+std::to_string(int(std::ceil(amount)))+"/мес.");
+        }
+        if(rows.empty())rows.push_back("Причина агрессии ещё не записана. Для старых войн обновление не выдумывает исторический мотив.");
+        return rows;
+    }
     void recordStrategicAction(int actor,int target,hoi5::ForeignAction action,double amount) {
         ensureStrategicBrains();
         if(actor<0 || target<0 || actor>=int(profiles.size()) || target>=int(profiles.size())) return;
         auto& from=strategyCampaign.brains[actor];auto& to=strategyCampaign.brains[target];
         if(int(action)<int(from.actions.size()))++from.actions[int(action)];
         using A=hoi5::ForeignAction;
+        if(action==A::justify || action==A::war)recordBotWarMotive(actor,target,action==A::justify);
+        if(action==A::war) {from.nextReview=to.nextReview=botHours;}
+        if(action==A::justify) {
+            to.nextReview=botHours;
+            if(auto bot=std::ranges::find(supplyBots,target,&hoi5::BotSupplyState::owner);bot!=supplyBots.end()) {
+                bot->urgent=true;bot->nextDaily=bot->nextSupplyPlan=bot->nextDefensePlan=bot->nextRecruitment=bot->nextAir=bot->nextMicro=bot->nextDiplomacy=botHours;
+                bot->nextEconomy=std::min(bot->nextEconomy,double(botHours));
+            }
+        }
         if(action==A::aid) {
             from.aidGiven+=amount;to.aidReceived+=amount;
             auto& memory=to.memories[actor];
@@ -396,7 +472,7 @@
         auto& brain=strategyCampaign.brains[owner];auto& plan=brain.plan;
         const auto kind=std::size_t(plan.kind);
         plan.phase=phase;plan.reason=reason;plan.moneyReserved=0.;plan.phaseSince=botHours;
-        brain.nextReview=botHours+720;
+        brain.nextReview=botHours+((reason==hoi5::StrategicReason::emergency || reason==hoi5::StrategicReason::conditionsLost || botAtWar(owner))?24:720);
         if(phase==hoi5::StrategicPhase::succeeded)++brain.succeeded[kind];
         else if(phase==hoi5::StrategicPhase::failed)++brain.failed[kind];
         else ++brain.cancelled[kind];
@@ -509,13 +585,13 @@
             if(!war && !strategicThreat(owner,other) && power(other)>strongest) {strongest=power(other);partner=other;}
             (void)ties;
         }
-        for(const auto& [key,value]:bot.dependencies)if(key.first>=0 && key.first<int(land.size()) && land[key.first]>0 && botHours-value.observedHour<=720 && value.share>dependence) {
-            dependency=key.first;dependence=value.share;
+        for(const auto& [key,value]:bot.dependencies)if(key.first>=0 && key.first<int(land.size()) && land[key.first]>0 && botHours-value.observedHour<=720 && std::clamp(value.share,0.,1.)>dependence) {
+            dependency=key.first;dependence=std::clamp(value.share,0.,1.);
         }
         for(auto& [other,memory]:brain.memories) {
-            double current=0.;for(const auto& [key,value]:bot.dependencies)if(key.first==other && botHours-value.observedHour<=720)current=std::max(current,value.share);
+            double current=0.;for(const auto& [key,value]:bot.dependencies)if(key.first==other && botHours-value.observedHour<=720)current=std::max(current,std::clamp(value.share,0.,1.));
             memory.peakDependency=std::max(memory.peakDependency,current);
-            memory.dependency=current;
+            memory.dependency=std::clamp(current,0.,1.);
             if(diplomacy.relation(owner,other).embargoes.contains(other) && current<.2 && diplomacy.countries[owner].food>=.9 && diplomacy.countries[owner].goods>=.9) {
                 if(memory.embargoSince<0)memory.embargoSince=botHours;
                 if(owner==controlledCountry && memory.peakDependency>.6 && botHours-memory.embargoSince>=8760)awardStrategicAchievement(16);
@@ -525,17 +601,18 @@
         const auto add=[&](K kind,double score,int target=-1,int ally=-1) {
             const bool offensive=kind==K::limitedWar || kind==K::revenge || kind==K::secondFront || kind==K::betrayal;
             if(offensive && target>=0 && !neighbours.contains(target))return;
-            const double opposing=target>=0?power(target):0.;
-            const double militaryRisk=offensive?std::clamp(opposing/std::max(1.,ownPower)-.7,0.,2.)*20.*(1.-personality[T::risk]):0.;
+            const double opposing=target>=0?(offensive?botCoalitionPower(bot,target,owner):power(target)):0.;
+            const double friendly=offensive && target>=0?botCoalitionPower(bot,owner,target):ownPower;
+            const double militaryRisk=offensive?std::clamp(opposing/std::max(1.,friendly)-.7,0.,2.)*20.*(1.-personality[T::risk]):0.;
             double relationCost=0.;
             if(target>=0) {
                 const auto& memory=brain.memories[target];
                 if(offensive)relationCost=(memory.attachment+memory.gratitude)*personality[T::loyalty]*25.;
-                if(target==controlledCountry)score+=(offensive?personality.playerRivalry-personality.playerAffinity:personality.playerAffinity-personality.playerRivalry)*20.;
+                if(humanProduction(target))score+=(offensive?personality.playerRivalry-personality.playerAffinity:personality.playerAffinity-personality.playerRivalry)*20.;
             }
             const double scarcityCost=offensive && profiles[owner].budget<5e6?20.:0.;
             const double utility=hoi5::strategicUtility(score,0.,0.,0.,scarcityCost,militaryRisk,relationCost,0.);
-            candidates.push_back({kind,target,-1,ally,utility});
+            candidates.push_back({kind,target,-1,ally,utility,score,scarcityCost,militaryRisk,relationCost});
         };
         const bool atWar=enemy>=0;
         const bool crisis=profiles[owner].budget<0 || diplomacy.countries[owner].support<.4;
@@ -615,26 +692,34 @@
                 add(K::twoFronts,55.+personality[T::aggression]*25.,bot.course.second,other);
             }
         }
+        if(strategicDecisionObserver)strategicDecisionObserver(owner,candidates);
         const auto selected=std::ranges::max_element(candidates,{},&hoi5::StrategicCandidate::score);
         auto& plan=brain.plan;
         plan.moneyReserved=std::min(plan.moneyReserved,std::max(0.,profiles[owner].budget*.1));
         const bool wasActive=plan.id && plan.active();
+        const bool holdingLimitedObjective=botCapturedLimitedObjective(owner,plan.target)>=0;
         if(plan.id && plan.active()) {
             if(plan.target>=0 && (plan.target>=int(land.size()) || !land[plan.target])) {
                 const bool achieved=plan.region>=0 && tiles[plan.region].owner==owner;
                 finishStrategicPlan(owner,achieved?P::succeeded:P::cancelled,achieved?R::achieved:R::conditionsLost);
             }
-            else if(botHours>=plan.deadline)finishStrategicPlan(owner,plan.progress>=1.?P::succeeded:P::failed,R::deadline);
-            else if(crisis && plan.kind!=K::recovery && plan.kind!=K::doctrineChange && plan.kind!=K::lastReserve && plan.kind!=K::escalation) {
+            else if(plan.kind==K::limitedWar && plan.target>=0 && plan.region>=0 &&
+                    plan.region<int(tiles.size()) && tiles[plan.region].owner==owner && !holdingLimitedObjective)
+                finishStrategicPlan(owner,P::succeeded,R::achieved);
+            else if(!holdingLimitedObjective && botHours>=plan.deadline)
+                finishStrategicPlan(owner,plan.progress>=1.?P::succeeded:P::failed,R::deadline);
+            else if(!holdingLimitedObjective && crisis && plan.kind!=K::recovery && plan.kind!=K::doctrineChange && plan.kind!=K::lastReserve && plan.kind!=K::escalation) {
                 if(plan.kind==K::embargo && plan.target>=0 && diplomacy.relation(owner,plan.target).embargoes.contains(owner) &&
                     strategicDiplomaticAction(owner,plan.target,A::embargo) && plan.target==controlledCountry && strategyCampaign.sanctionInitiator==owner && strategyCampaign.sanctionPeak>=2)
                     awardStrategicAchievement(17);
                 finishStrategicPlan(owner,P::cancelled,R::emergency);
             }
-            else if(botHours-plan.created>=720 && selected!=candidates.end() && hoi5::strategicMaySwitch(plan.score,selected->score))
+            else if(!(plan.kind==K::limitedWar && plan.region>=0 && plan.target>=0 &&
+                      diplomacy.hostile(owner,plan.target)) && botHours-plan.created>=720 &&
+                    selected!=candidates.end() && hoi5::strategicMaySwitch(plan.score,selected->score))
                 finishStrategicPlan(owner,P::cancelled,R::conditionsLost);
         }
-        if(wasActive && !plan.active())return;
+        if(wasActive && !plan.active() && !atWar && !crisis && !botCapitalThreatened(owner))return;
         if(!plan.id || !plan.active()) {
             if(selected==candidates.end())return;
             plan={};plan.id=brain.nextPlanId++;plan.kind=selected->kind;plan.target=selected->target;plan.partner=selected->partner;
@@ -645,7 +730,8 @@
                 for(const auto& [family,equipment]:unit.vehicleEquipment)for(const auto& [model,count]:equipment.models)if(model>0)plan.initialModernEquipment+=count;
             if(plan.target>=0) {
                 plan.initialTargetPower=power(plan.target);plan.initialTargetBudget=profiles[plan.target].budget;
-                for(const auto& region:bot.regions)for(int tile:region.borders)for(int next:botGeography.adjacent(tile))
+                if(plan.kind==K::limitedWar)plan.region=botLimitedWarOpportunity(bot,plan.target).tile;
+                else for(const auto& region:bot.regions)for(int tile:region.borders)for(int next:botGeography.adjacent(tile))
                     if(tiles[next].owner==plan.target && !airDefenseWater(next) && (plan.region<0 || next<plan.region))plan.region=next;
                 if(plan.kind==K::revenge && brain.memories[plan.target].lostRegion>=0)plan.region=brain.memories[plan.target].lostRegion;
             }
@@ -779,8 +865,12 @@
             plan.progress=botHours-plan.created>=1440 && land[owner]>=plan.initialLand?1.:0.;break;
         case K::limitedWar:case K::counterattack:case K::revenge:case K::secondFront:
             bot.courseBias[std::size_t(hoi5::BotCourse::warPreparation)]=20.;
-            if(plan.target>=0 && !atWar)strategicDiplomaticAction(owner,plan.target,A::justify);
-            plan.progress=plan.region>=0 && tiles[plan.region].owner==owner?1.:0.;break;
+            if(plan.target>=0 && !atWar && !(plan.kind==K::limitedWar && plan.region>=0 &&
+                tiles[plan.region].owner==owner))strategicDiplomaticAction(owner,plan.target,A::justify);
+            if(plan.kind==K::limitedWar && plan.region>=0 && tiles[plan.region].owner==owner) {
+                plan.progress=diplomacy.hostile(owner,plan.target)?.75:1.;
+            } else plan.progress=plan.region>=0 && tiles[plan.region].owner==owner?1.:0.;
+            break;
         case K::warChest:
             plan.progress=profiles[owner].budget>=std::max(1e7,plan.moneyReserved*3.)?1.:0.;break;
         case K::rearmament: {

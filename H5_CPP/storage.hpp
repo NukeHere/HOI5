@@ -14,9 +14,15 @@ inline std::string_view storageBucket(std::string_view resource) {
         "infantry_equipment","old_assault_rifles","small_arms_ammo","old_light_artillery",
         "light_artillery_ammo","old_light_aa_artillery","light_aa_ammo","old_ifv","old_at_missiles",
         "autocannon_ammo","artillery_ammo","tank_ammo","anti_air_ammo","spare_parts","field_supplies","ships"};
-    if (std::find(fuel.begin(),fuel.end(),resource) != fuel.end()) return "fuel";
-    if (std::find(semi.begin(),semi.end(),resource) != semi.end()) return "semi_finished";
-    if (std::find(manufactured.begin(),manufactured.end(),resource) != manufactured.end()) return "finished";
+    static const auto buckets=[&] {
+        std::unordered_map<std::string_view,std::string_view> index;
+        index.reserve(fuel.size()+semi.size()+manufactured.size());
+        for(auto key:fuel)index.emplace(key,"fuel");
+        for(auto key:semi)index.emplace(key,"semi_finished");
+        for(auto key:manufactured)index.emplace(key,"finished");
+        return index;
+    }();
+    if(const auto found=buckets.find(resource);found!=buckets.end())return found->second;
     return "raw";
 }
 

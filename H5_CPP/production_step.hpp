@@ -15,9 +15,20 @@ inline ProductionStepResult calculateProductionStep(const Production& model,cons
         const double reserved=std::min(amount,value(stocks,key));stocks[key]-=reserved;
         held[key]=reserved;heldBuckets[storageBucket(key)]+=reserved;
     }
+    Stockpile remainingStorage;bool storageReady=false;
     result.ratios=runProduction(model,stocks,hours,[&](auto key,double amount) {
         result.output[key]+=amount;
-        const double accepted=std::min(amount,std::max(0.,freeStorage(capacity,stocks,key)-value(heldBuckets,storageBucket(key))));
+        const auto bucket=storageBucket(key);
+        // National lines publish all output after consuming their inputs.
+        // Scan occupied storage once, preserving the old subtraction order.
+        if(model.nationalPlan && !storageReady) {
+            remainingStorage=capacity;
+            for(const auto& [resource,heldAmount]:stocks)remainingStorage[storageBucket(resource)]-=heldAmount;
+            storageReady=true;
+        }
+        const double free=model.nationalPlan?std::max(0.,remainingStorage.at(bucket)):freeStorage(capacity,stocks,key);
+        const double accepted=std::min(amount,std::max(0.,free-value(heldBuckets,bucket)));
+        if(model.nationalPlan)remainingStorage[bucket]-=accepted;
         stocks[key]+=accepted;result.produced[key]+=accepted;return accepted;
     },[&](auto key,double used,double need) {
         const int index=key=="food"?0:key=="consumer_goods"?1:-1;

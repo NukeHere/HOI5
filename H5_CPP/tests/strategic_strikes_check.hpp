@@ -12,6 +12,30 @@ inline int checkStrategicStrikes(const std::filesystem::path& directory) {
     };
     const auto order=[](int source){hoi5::StrategicOrder p;p.source=source;p.origin=205;p.targets={209};p.count=4;p.categories=1u<<3;return p;};
     {
+        hoi5::AirSalvo salvo{0,205,209,207,1,&hoi5::munitions[4],4.,2.,.5,true};salvo.visualSeed=91;
+        std::stringstream actual(std::ios::in|std::ios::out|std::ios::binary),legacy(std::ios::in|std::ios::out|std::ios::binary);
+        hoi5::save::Archive a(actual,false),b(legacy,false);a(salvo);
+        b(salvo.owner,salvo.origin,salvo.target,salvo.current,salvo.count,salvo.weapon,salvo.distance,salvo.remaining,salvo.interceptability,
+            salvo.strategic,salvo.sourceWing,salvo.targetObject,salvo.inbound,salvo.terminalReactionSpent,salvo.sourceAircraft);
+        check(actual.str()==legacy.str(),"visual projectile identity preserves existing save byte layout");
+    }
+
+    {
+        for(bool nuclear:{false,true}){
+            auto world=scenario();hoi5::StrategicStrike strike;strike.id=19;strike.order.owner=0;strike.order.nuclear=nuclear;strike.arrived=1;
+            hoi5::AirSalvo salvo{0,205,209,209,1,&hoi5::munitions[4],4.,0.,1.,true};salvo.visualSeed=7;
+            const auto offset=hoi5::strategicImpactOffset(strike.id,salvo.visualSeed,salvo.target,world.campaignSeed);
+            check(std::hypot(offset[0],offset[1])<=22.,"missile scatter remains inside its target hex");
+            check(offset!=hoi5::strategicImpactOffset(strike.id,8,salvo.target,world.campaignSeed),"different missiles have distinct stable scatter");
+            world.strategicImpact(strike,salvo);
+            check(!world.visualState.effects.empty(),"every arriving missile leaves an impact effect");
+            const auto expected=hoi5::visual::hexCenter({209%world.size,209/world.size});
+            const auto& impact=world.visualState.effects.back();
+            check(std::hypot(impact.position.x-expected.x-offset[0],impact.position.y-expected.y-offset[1])<.0001,"ordinary and nuclear explosions coincide with missile endpoint");
+        }
+    }
+
+    {
         auto world=scenario();
         world.tiles[209].buildings[hoi5::industry].area=1.;
         world.tiles[209].buildings[hoi5::industry].health=1.;
@@ -104,6 +128,28 @@ inline int checkStrategicStrikes(const std::filesystem::path& directory) {
         const double before=world.tiles[209].population;for(int i=0;i<15;++i)world.advanceStrategicStrikes(6);
         check(world.tiles[209].population<before && world.strategic.strikes.front().civilianLosses>0,"nuclear damage recorded");
         check(std::abs(world.demographics[209].total()-world.tiles[209].population)<1e-6,"nuclear losses match cohorts");
+    }
+    {
+        auto world=scenario();world.deployMissileBattery(0,205);
+        auto& battery=world.strategic.batteries.back();bool accepted=false;
+        world.tiles[206].supply=0.;
+        world.orderMissileBatteryMove(battery,206,&accepted);
+        check(accepted,"manual launcher movement must not require supply coverage of empty territory");
+        world.advanceStrategicStrikes(6);
+        check(battery.tile==206,"launcher follows manual map movement order");
+        world.orderMissileBatteryMove(battery,209,&accepted);
+        check(!accepted,"manual movement cannot enter enemy territory");
+    }
+    {
+        auto world=scenario();world.tiles[208].population=1000000.;world.tiles[208].buildings[hoi5::city]={};
+        world.tiles[208].buildings[hoi5::city].area=1.;world.tiles[208].buildings[hoi5::city].health=1.;world.refreshDemographicTotals();
+        hoi5::StrategicStrike strike;strike.order.owner=0;strike.order.nuclear=true;strike.arrived=1;
+        hoi5::AirSalvo salvo{0,205,209,209,1,&hoi5::munitions[4],4.,0.,1.,true};
+        world.strategicImpact(strike,salvo);
+        check(std::abs(world.tiles[209].buildings[hoi5::city].health-.15)<1e-8,"nuclear central building damage is 85 percent points");
+        check(std::abs(world.tiles[208].buildings[hoi5::city].health-.60)<1e-8,"nuclear adjacent building damage is 40 percent points");
+        check(std::abs(world.tiles[209].population-800000.)<1. && std::abs(world.tiles[208].population-940000.)<1.,"nuclear civilian losses at centre and adjacent hex");
+        std::cout<<"Nuclear direct impact: buildings -85/-40 points, population -20/-6 percent, centre/neighbour\n";
     }
     {
         auto world=scenario();world.deployMissileBattery(0,204);auto plan=order(1);plan.repeat=true;plan.interval=24;plan.maximumVolleys=2;

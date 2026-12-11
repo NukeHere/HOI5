@@ -3,6 +3,7 @@
 #include "production.hpp"
 #include "vehicle_models.hpp"
 #include "format_amount.hpp"
+#include "text_field.hpp"
 #include <optional>
 
 namespace hoi5 {
@@ -90,6 +91,9 @@ struct ProductionPanel {
     std::function<std::string(std::string_view)> name;
     float scroll{}, catalogScroll{}, maximumScroll{}, catalogMaximumScroll{};
     bool catalogOpen{}, confirmDuplicate{};
+    TextField catalogSearch{.limit=80};
+    bool catalogSearchFocused{};
+    sf::FloatRect catalogSearchBounds;
     std::string_view selected;
     double previewPower = 10, totalPower{};
     sf::FloatRect bounds, listBounds, catalogBounds, scrollTrack, catalogTrack;
@@ -102,6 +106,23 @@ struct ProductionPanel {
 
     void cancelPointerCapture() {
         draggingSlider.reset(); draggingScroll=draggingCatalog=false;
+    }
+
+    void openCatalog() {
+        catalogOpen=true;
+        catalogScroll=0;
+        confirmDuplicate=false;
+        catalogSearch.set({});
+        catalogSearchFocused=true;
+    }
+
+    static sf::String foldSearch(sf::String value) {
+        for (std::size_t i=0;i<value.getSize();++i) {
+            auto& ch=value[i];
+            if ((ch>=U'A' && ch<=U'Z') || (ch>=U'А' && ch<=U'Я')) ch+=32;
+            if (ch==U'Ё' || ch==U'ё') ch=U'е';
+        }
+        return value;
     }
 
     void updateSlider(float x) {
@@ -145,9 +166,27 @@ struct ProductionPanel {
             if(confirmDuplicate) confirmDuplicate=false; else catalogOpen=false;
             return true;
         }
+        if (catalogOpen && !confirmDuplicate && catalogSearchFocused) {
+            if (const auto* key=e.getIf<sf::Event::KeyPressed>()) {
+                const auto before=catalogSearch.value;
+                catalogSearch.key(*key);
+                if (before!=catalogSearch.value) catalogScroll=0;
+                return true;
+            }
+            if (const auto* input=e.getIf<sf::Event::TextEntered>()) {
+                const auto before=catalogSearch.value;
+                catalogSearch.insert(sf::String(input->unicode));
+                if (before!=catalogSearch.value) catalogScroll=0;
+                return true;
+            }
+        }
         if (const auto* click=e.getIf<sf::Event::MouseButtonPressed>()) {
             pointer=sf::Vector2f(click->position);
             if(click->button != sf::Mouse::Button::Left) return catalogOpen || bounds.contains(pointer);
+            if (catalogOpen && !confirmDuplicate) {
+                catalogSearchFocused=catalogSearchBounds.contains(pointer);
+                if (catalogSearchFocused) return true;
+            }
             for(const auto& s:sliders) if(s.bounds.contains(pointer)) { draggingSlider=s; updateSlider(pointer.x); return true; }
             if(!confirmDuplicate && catalogOpen && catalogTrack.contains(pointer)) { draggingCatalog=true; updateScroll(pointer.y,true); return true; }
             if(!catalogOpen && scrollTrack.contains(pointer)) { draggingScroll=true; updateScroll(pointer.y,false); return true; }
@@ -231,16 +270,25 @@ struct ProductionPanel {
     sf::Color availability(double stock,double need) const {
         return need<=0 || stock>=need ? green : stock<need/120. ? red : yellow;
     }
+    static std::string monthlyQuantity(double amount) {
+        const double magnitude=std::abs(amount);
+        std::ostringstream result;
+        result<<std::fixed<<std::setprecision(magnitude<5.?2:magnitude<20.?1:0)<<amount;
+        return result.str();
+    }
     void chip(sf::RenderTarget& target,const sf::Font& font,std::string_view key,double amount,
               sf::Vector2f p,float width,sf::Color color) {
         box(target,{p,{width,48}},{34,46,58},{66,85,101}); productionGlyph(target,p+sf::Vector2f{6,8},30,key,color);
         text(target,font,name(key),p+sf::Vector2f{42,3},16,{216,227,237},width-47);
-        text(target,font,formatAmount(amount)+" / мес.",p+sf::Vector2f{42,25},16,color,width-47);
+        text(target,font,monthlyQuantity(amount)+" / мес.",p+sf::Vector2f{42,25},16,color,width-47);
+    }
+    bool recipeAvailable(std::string_view key) const {
+        return !researchRequirement || researchRequirement(key).empty();
     }
     void appendSelected() {
         if(!plan) return;
         const auto* recipe=productionRecipe(selected);
-        if(!selectedVehicle && (!recipe || recipe->building!=industry)) return;
+        if(!selectedVehicle && (!recipe || recipe->building!=industry || !recipeAvailable(selected))) return;
         const auto key=selectedVehicle?vehicleRecipeKey(selectedVehicle,upgradingVehicle):recipe->id;
         if (remoteEdit) remoteEdit(Edit::add,0,key,previewPower);
         else plan->push_back({key,previewPower});
@@ -265,7 +313,7 @@ struct ProductionPanel {
         text(window,font,"На месяц",{292,179},15,green);
         text(window,font,"Запас меньше месяца",{386,179},15,yellow);
         text(window,font,"Не хватает на тик",{574,179},15,red);
-        button(window,font,"+ Добавить рецепт",{{width-247,143},{205,34}},[this] { catalogOpen=true; catalogScroll=0; confirmDuplicate=false; },"Открыть каталог рецептов");
+        button(window,font,"+ Добавить рецепт",{{width-247,143},{205,34}},[this] { openCatalog(); },"Открыть каталог рецептов");
         button(window,font,"X",{{width-38,102},{28,28}},[this] { if(close) close(); },"Закрыть производство");
         std::vector<float> positions{0.f};
         for(const auto& line:model.lines) {
@@ -361,20 +409,44 @@ struct ProductionPanel {
         text(window,font,"Добавить рецепт",{left+20,top+15},26);
         button(window,font,"X",{{left+width-40,top+14},{28,28}},[this] { catalogOpen=confirmDuplicate=false; },"Закрыть каталог");
         text(window,font,"Доступные • уже добавленные — серым",{left+20,top+58},17,muted,width-40);
+        catalogSearchBounds={{left+12,top+87},{width*.46f-28,32}};
+        box(window,catalogSearchBounds,{22,34,46},catalogSearchFocused?sf::Color{134,183,213}:muted);
+        auto visibleSearch=catalogSearch.value;
+        if (catalogSearchFocused) visibleSearch.insert(catalogSearch.caret,sf::String(U"|"));
+        const auto searchBytes=visibleSearch.toUtf8();
+        text(window,font,catalogSearch.value.isEmpty()?"Поиск рецептов":
+            std::string(searchBytes.begin(),searchBytes.end()),catalogSearchBounds.position+sf::Vector2f{8,5},
+            16,catalogSearch.value.isEmpty()?muted:sf::Color{220,233,245},catalogSearchBounds.size.x-16);
+        const auto query=foldSearch(catalogSearch.value);
+        const auto matches=[&](std::string_view value) {
+            return query.isEmpty() || foldSearch(sf::String::fromUtf8(value.begin(),value.end())).find(query)!=sf::String::InvalidPos;
+        };
         std::vector<const Recipe*> catalog;
-        for(const auto& recipe:recipes) if(recipe.building==industry) catalog.push_back(&recipe);
+        for(const auto& recipe:recipes)
+            if(recipe.building==industry && recipeAvailable(recipe.id) && (matches(name(recipe.id)) || matches(recipe.id))) catalog.push_back(&recipe);
+        std::vector<const VehicleRecipe*> models;
+        if (vehicleState && vehicleRegistry) for (int id:vehicleState->owned)
+            if (const auto* model=vehicleRegistry->find(id);model && matches(model->name)) models.push_back(model);
         const auto exists=[this](std::string_view id) { return plan && std::ranges::any_of(*plan,[&](auto line) { return line.recipe==id; }); };
         std::stable_sort(catalog.begin(),catalog.end(),[&](auto a,auto b) { return exists(a->id)<exists(b->id); });
-        if(selected.empty()) selected=catalog.front()->id;
-        catalogBounds={{left+12,top+94},{width*.46f-28,std::max(80.f,bottom-top-112)}};
+        if (selectedVehicle && std::ranges::find(models,selectedVehicle,&VehicleRecipe::id)==models.end()) {
+            selectedVehicle=0;
+            upgradingVehicle=false;
+        }
+        if (!selectedVehicle && std::ranges::find(catalog,selected,&Recipe::id)==catalog.end()) {
+            confirmDuplicate=false;
+            selected=catalog.empty()?std::string_view{}:catalog.front()->id;
+            if (selected.empty() && !models.empty()) selectedVehicle=models.front()->id;
+        }
+        catalogBounds={{left+12,top+129},{width*.46f-28,std::max(80.f,bottom-top-147)}};
         catalogTrack={{catalogBounds.position.x+catalogBounds.size.x+2,catalogBounds.position.y},{12,catalogBounds.size.y}};
-        const std::size_t modelCount=vehicleState?vehicleState->owned.size():0;
+        const std::size_t modelCount=models.size();
         catalogMaximumScroll=std::max(0.f,float(catalog.size()+modelCount)*54-catalogBounds.size.y);
         catalogScroll=std::clamp(catalogScroll,0.f,catalogMaximumScroll);
         auto old=clip(window,catalogBounds);
         int modelRow=0;
-        if(vehicleState && vehicleRegistry)for(int id:vehicleState->owned) {
-            const auto* vehicle=vehicleRegistry->find(id);
+        for (const auto* vehicle:models) {
+            const int id=vehicle->id;
             const float y=catalogBounds.position.y+modelRow++*54-catalogScroll;
             if(!vehicle || y+50<catalogBounds.position.y || y>bottom)continue;
             const sf::FloatRect rect{{catalogBounds.position.x,y},{catalogBounds.size.x,50}};
@@ -400,6 +472,10 @@ struct ProductionPanel {
             if(auto clipped=rect.findIntersection(catalogBounds)) hits.push_back({*clipped,[this,id=recipe->id] { selected=id; selectedVehicle=0; upgradingVehicle=false; confirmDuplicate=false; },added ? "Рецепт уже есть в производстве" : "Посмотреть рецепт"});
         }
         window.setView(old); scrollbar(window,catalogTrack,catalogScroll,catalogMaximumScroll,catalogBounds.size.y);
+        if (catalog.empty() && models.empty()) {
+            text(window,font,"Ничего не найдено",catalogBounds.position+sf::Vector2f{8,8},16,muted);
+            return;
+        }
         const auto* vehicle=selectedVehicle && vehicleState && vehicleRegistry && vehicleState->owned.contains(selectedVehicle)?
             vehicleRegistry->find(selectedVehicle):nullptr;
         if(!vehicle)selectedVehicle=0;
@@ -437,14 +513,10 @@ struct ProductionPanel {
         const double perUnit=recipe->rate>0?recipe->powerCost/recipe->rate:0.;
         std::ostringstream work;
         work << std::setprecision(4) << perUnit;
-        text(window,font,"На ед. "+work.str()+" ПМ·мес.   |   "+formatAmount(recipe->rate*previewPower/recipe->powerCost)+" ед./мес.",
+        text(window,font,"На ед. "+work.str()+" ПМ·мес.   |   "+monthlyQuantity(recipe->rate*previewPower/recipe->powerCost)+" ед./мес.",
             {x,top+221},14,muted,detailWidth);
         const double cash=moneyCost?moneyCost(vehicle?vehicleRecipeKey(vehicle->id,upgradingVehicle):selected)*recipe->rate*previewPower/recipe->powerCost:0.;
         text(window,font,"Вход за месяц"+(cash>0?" · деньги "+formatAmount(cash):""),{x,top+239},17,muted);
-        if(!vehicle && researchRequirement) {
-            const auto required=researchRequirement(selected);
-            if(!required.empty())text(window,font,"Требуется: "+required,{x,top+74},14,yellow,detailWidth);
-        }
         float y=top+270;
         const float inputHeight=recipe->inputs.size()>4?24.f:54.f;
         for(auto [key,amount]:recipe->inputs) if(amount>0) {
@@ -455,7 +527,7 @@ struct ProductionPanel {
                 available=held==vehicleState->stock.models.end()?0.:held->second;
             }
             if(inputHeight==54.f)chip(window,font,key,need,{x,y},detailWidth,availability(available,need));
-            else text(window,font,name(key)+"  "+formatAmount(need)+" / мес.",{x,y},15,availability(available,need),detailWidth);
+            else text(window,font,name(key)+"  "+monthlyQuantity(need)+" / мес.",{x,y},15,availability(available,need),detailWidth);
             y+=inputHeight;
         }
         if(recipe->inputs.empty()) { text(window,font,"Не требуется сырьё",{x,y},18,muted); y+=35; }

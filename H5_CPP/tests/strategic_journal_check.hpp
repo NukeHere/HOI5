@@ -19,6 +19,10 @@ inline int checkStrategicJournal(const std::filesystem::path& output) {
         return rows;
     };
     inspect();world.controlCountry(1);
+    world.recordBotWarMotive(1,0,true,0);
+    world.recordBotWarMotive(2,0,false,2,1);
+    world.strategyCampaign.record({world.botHours,2,0,1,200,hoi5::StrategicReason::none,0.});
+    world.strategyCampaign.record({world.botHours,2,0,1,201,hoi5::StrategicReason::emergency,1e6});
     const auto rows=inspect();
     if(rows.empty() || rows.front().text.find("ВЫБРАННЫЙ БОТ")==std::string::npos)
         throw std::runtime_error("Selected bot must be shown first");
@@ -30,6 +34,12 @@ inline int checkStrategicJournal(const std::filesystem::path& output) {
     sf::Font font;const auto* windows=std::getenv("WINDIR");
     if(!windows || !font.openFromFile(std::filesystem::path(windows)/"Fonts/segoeui.ttf"))throw std::runtime_error("Debug font unavailable");
     std::filesystem::create_directories(output);
+    hoi5::SimulationClock motiveClock;
+    hoi5::save::writeGame(output/"war-motives.h5save",world,motiveClock,true);
+    const auto restored=hoi5::save::readGame(output/"war-motives.h5save",motiveClock);
+    const auto restoredReasons=restored.botWarReasonLines(2);
+    if(std::ranges::none_of(restoredReasons,[](const auto& reason){return reason.find("призыв союзника")!=std::string::npos;}))
+        throw std::runtime_error("War motive disappeared after save/load");
     hoi5::StrategicJournalPanel panel;panel.open=true;
     const auto draw=[&](const char* name) {
         window.clear({15,22,32});panel.draw(window,font,world);

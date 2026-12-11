@@ -4,6 +4,7 @@
 #include "production_graph.hpp"
 #include <set>
 #include <functional>
+#include <unordered_map>
 
 namespace hoi5 {
 
@@ -126,14 +127,20 @@ void accumulateTileProduction(Production& result,const Tile& tile,
 }
 
 inline const Recipe* productionRecipe(std::string_view id) {
-    for (const auto& recipe : recipes) if (recipe.id == id) return &recipe;
-    return nullptr;
+    static const auto index=[] {
+        std::unordered_map<std::string_view,const Recipe*> result;
+        for(const auto& recipe:recipes)result.emplace(recipe.id,&recipe);
+        return result;
+    }();
+    const auto found=index.find(id);
+    return found==index.end()?nullptr:found->second;
 }
 template<class Tile>
-double productionPower(const std::vector<Tile>& tiles,int country,double efficiency = 1.) {
+double productionPower(const std::vector<Tile>& tiles,int country,double efficiency = 1.,const std::vector<int>* territory=nullptr) {
     double power = 0;
-    for (const auto& tile : tiles) if (tile.owner == country)
-        power += std::max(0.,tile.buildings[industry].area)*std::clamp(tile.buildings[industry].health,0.,1.)*100.;
+    const auto add=[&](const auto& tile){power+=std::max(0.,tile.buildings[industry].area)*std::clamp(tile.buildings[industry].health,0.,1.)*100.;};
+    if(territory)for(int tile:*territory)add(tiles[tile]);
+    else for(const auto& tile:tiles)if(tile.owner==country)add(tile);
     return power*(std::isfinite(efficiency) ? std::max(0.,efficiency) : 0.);
 }
 inline ProductionPlan startingProductionPlan(double power) {
@@ -160,6 +167,11 @@ inline ProductionPlan demandProductionPlan(double power,const Production& passiv
     // Reserves and one-off orders may be postponed while stocks cover them; recurring
     // civilian upkeep below is never mistaken for another stock-replenishment order.
     for(auto& [key,amount]:endUse) amount=std::max(0.,amount+(amount*.5-value(stocks,key))/3.);
+    // Household consumption recurs even with full warehouses. Rebuild a modest
+    // buffer as well: exact just-in-time output is brittle between weekly trades.
+    const double householdGoods=value(passive[upkeep].inputs,"consumer_goods");
+    endUse["consumer_goods"]+=householdGoods*.10+
+        std::max(0.,householdGoods*.5-value(stocks,"consumer_goods"))/3.;
     for(auto [key,amount]:recurrentSales) endUse[key]+=std::max(0.,amount);
     Stockpile baseOutput;
     const double baseFood=value(passive[raw].outputs,"food");
@@ -191,6 +203,12 @@ inline ProductionPlan demandProductionPlan(double power,const Production& passiv
         const double machines=upkeepGoods>0?150.*std::clamp(upkeepGoods/1000.,.5,2.4):0.;
         bootstrap["machinery"]=std::max(0.,machines-value(stocks,"machinery")/3.);
         assigned=close(bootstrap);
+        // A large settlement-repair bill must not reserve the entire country
+        // before households get any goods. Keep a bridge for building, not a monopoly.
+        if(const double cost=sum(assigned);cost>power*.25 && cost>0.) {
+            for(auto& [key,amount]:bootstrap)amount*=std::max(0.,power)*.25/cost;
+            assigned=close(bootstrap);
+        }
         const double reserved=sum(assigned);
         if(reserved>power) for(auto& [key,amount]:assigned) amount*=std::max(0.,power)/reserved;
         else {

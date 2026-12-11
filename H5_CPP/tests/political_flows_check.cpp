@@ -5,6 +5,44 @@
 #include <iostream>
 
 int main() {
+    for (const bool atWar : {false,true}) {
+        const double expectedGain = atWar ? .10 : .50;
+        if (std::abs(hoi5::CountryPolitics{}.capitalFlow(atWar).daily()-expectedGain) > 1e-12) {
+            std::cerr << "Political capital gain differs from the balanced daily rate\n";
+            return 1;
+        }
+        hoi5::Diplomacy diplomacy;
+        diplomacy.countries.resize(2);
+        std::vector<hoi5::StartingProfile> profiles(2);
+        for (auto& profile : profiles) {
+            profile.population = 20000000;
+            profile.budget = 20000000;
+        }
+        diplomacy.countries[0].capital = 5.;
+        diplomacy.countries[1].capital = 65.;
+        diplomacy.relation(0,1).war = atWar;
+        diplomacy.advance(1,profiles);
+        const double lowGain = diplomacy.countries[0].capital - 5.;
+        const double highGain = diplomacy.countries[1].capital - 65.;
+        if (std::abs(lowGain-expectedGain) > .001 || std::abs(lowGain-highGain) > 1e-12) {
+            std::cerr << "Daily update applied the wrong political capital gain\n";
+            return 1;
+        }
+    }
+    {
+        hoi5::Diplomacy diplomacy;diplomacy.countries.resize(2);diplomacy.day=200;
+        auto& war=diplomacy.relation(0,1);war.war=true;war.warStarted=1;war.warAggressor=0;
+        std::vector<hoi5::StartingProfile> states(2);
+        diplomacy.countries[0].refreshSupport();diplomacy.countries[1].refreshSupport();
+        const auto attacker=diplomacy.countries[0].support,defender=diplomacy.countries[1].support;
+        hoi5::ForeignOffer offer{0,1,200,hoi5::ForeignAction::peace};
+        if(!diplomacy.resolve(offer,true,states) || war.war ||
+            diplomacy.countries[0].support>=attacker || diplomacy.countries[1].support<=defender)return 1;
+        const double victory=diplomacy.countries[1].support;
+        diplomacy.countries[1].warOutcomeSupport(.08);
+        diplomacy.countries[1].refreshSupport();
+        if(diplomacy.countries[1].support<=victory)return 1;
+    }
     // Ordinary unmet preferences must not radicalize a healthy country over decades.
     // Exercise the real daily support, legitimacy and faction feedback together.
     hoi5::Diplomacy politics;

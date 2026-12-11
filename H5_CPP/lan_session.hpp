@@ -2,6 +2,8 @@
 
 #include <SFML/Network.hpp>
 #include <SFML/System/Time.hpp>
+#include <lz4.h>
+#include <lz4hc.h>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -13,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -24,7 +27,7 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 inline constexpr unsigned short discoveryPort = 46381;
 inline constexpr unsigned short gamePort = 46382;
-inline constexpr std::uint32_t protocol = 0x48354c02;
+inline constexpr std::uint32_t protocol = 0x48354c03;
 inline constexpr int maxCountries = 30;
 inline constexpr std::size_t chunkSize = 32768, maxGroups = 32;
 inline constexpr std::size_t maxWorldSize = 128 * 1024 * 1024;
@@ -63,13 +66,13 @@ struct Lobby {
     std::array<int, maxCountries> slots{}, levels{}, teams{}, capitals{};
     Names names{};
     std::array<std::string, maxCountries> players{};
-    std::array<bool, maxCountries> connected{};
+    std::array<bool, maxCountries> connected{}, disabledBots{};
     friend bool operator==(const Lobby&, const Lobby&) = default;
 
     void write(sf::Packet& packet) const {
         packet << seed << size << count << difficulty << loaded << started << saveName;
         for (int i = 0; i < count; ++i) {
-            packet << slots[i] << levels[i] << teams[i] << capitals[i] << players[i] << connected[i];
+            packet << slots[i] << levels[i] << teams[i] << capitals[i] << players[i] << connected[i] << disabledBots[i];
             for (const auto& name : names[i]) packet << name;
         }
     }
@@ -79,7 +82,7 @@ struct Lobby {
             return false;
         std::array<bool, maxCountries> occupied{};
         for (int i = 0; i < count; ++i) {
-            if (!(packet >> slots[i] >> levels[i] >> teams[i] >> capitals[i] >> players[i] >> connected[i]) ||
+            if (!(packet >> slots[i] >> levels[i] >> teams[i] >> capitals[i] >> players[i] >> connected[i] >> disabledBots[i]) ||
                 slots[i] < 0 || slots[i] >= maxCountries || std::exchange(occupied[slots[i]], true) ||
                 levels[i] < -1 || levels[i] > 3 || teams[i] < 0 || teams[i] > maxCountries ||
                 capitals[i] < -1 || capitals[i] >= size * size || players[i].size() > 96)
@@ -119,22 +122,39 @@ struct Snapshot {
 };
 
 struct PublishedSnapshot {
+    struct Block {
+        std::uint64_t hash;
+        std::string compressed;
+    };
     Snapshot data;
     std::vector<std::uint64_t> hashes;
-    std::vector<std::vector<std::uint64_t>> chunks;
+    std::vector<std::vector<Block>> chunks;
 
-    explicit PublishedSnapshot(Snapshot snapshot) : data(std::move(snapshot)) {
-        for (const auto& group : data.groups) {
+    explicit PublishedSnapshot(Snapshot snapshot,const PublishedSnapshot* previous=nullptr) : data(std::move(snapshot)) {
+        for (std::size_t index=0;index<data.groups.size();++index) {
+            const auto& group=data.groups[index];
             hashes.push_back(checksum(group));
             auto& parts = chunks.emplace_back();
-            for (std::size_t at = 0; at < group.size(); at += chunkSize)
-                parts.push_back(checksum(std::string_view(group).substr(at, chunkSize)));
+            for (std::size_t at = 0; at < group.size(); at += chunkSize) {
+                const auto raw = std::string_view(group).substr(at,chunkSize);
+                const auto hash=checksum(raw);
+                const auto part=at/chunkSize;
+                if (previous && index<previous->chunks.size() && part<previous->chunks[index].size() &&
+                    previous->chunks[index][part].hash==hash) {
+                    parts.push_back(previous->chunks[index][part]);
+                    continue;
+                }
+                std::string packed(raw.size()-1,'\0');
+                const int size=LZ4_compress_HC(raw.data(),packed.data(),int(raw.size()),int(packed.size()),4);
+                packed.resize(size > 0 ? std::size_t(size) : 0);
+                parts.push_back({hash,std::move(packed)});
+            }
         }
     }
 };
 
 enum class Message : std::uint8_t {
-    hello, welcome, denied, ping, lobby, command, manifest, chunk, commit, repair, notice, leave
+    hello, welcome, denied, ping, lobby, command, manifest, chunk, commit, repair, notice, leave, removed
 };
 
 // Each frame has a bounded length. A slow or incomplete TCP frame cannot hold
@@ -301,14 +321,16 @@ class Session {
             state.connected[row.country] = row.online;
         }
     }
-    void reject(Peer& peer, std::string message) {
+    void reject(Peer& peer, std::string message,Message type=Message::denied) {
         sf::Packet data;
         data << message;
-        peer.connection.send(Message::denied, data);
+        peer.connection.send(type, data);
         peer.closing = true;
     }
     bool hostMessage(Peer& peer, Message message, sf::Packet& data) {
-        if (peer.closing) return false;
+        // A heartbeat can arrive with the rejected handshake. Let pump()
+        // flush the denial before it removes this connection.
+        if (peer.closing) return true;
         if (!peer.token) {
             if (message != Message::hello) return false;
             std::uint32_t wire{};
@@ -322,7 +344,7 @@ class Session {
             const bool returning = credential != 0;
             auto* row = returning ? seat(credential) : nullptr;
             if (credential && (expectedLobby != lobbyId || !row || row->name != name)) {
-                reject(peer, "Место для переподключения недоступно");
+                reject(peer, "Место для переподключения недоступно",Message::removed);
                 return true;
             }
             if (!row) {
@@ -374,8 +396,16 @@ class Session {
         return true;
     }
     bool clientMessage(Message message, sf::Packet& data) {
-        if (message == Message::denied) {
-            if (!(data >> status) || !data.endOfPacket()) status = "Подключение отклонено";
+        if (message == Message::denied || message==Message::removed) {
+            std::string reason;
+            if (!(data >> reason) || !data.endOfPacket()) reason = "Подключение отклонено";
+            welcomed=false;
+            if (message==Message::removed) {
+                removedFromLobby=true;
+                resume.reset();
+                token=lobbyId=0;
+            }
+            showStatus(std::move(reason));
             return false;
         }
         if (message == Message::welcome && !welcomed) {
@@ -424,10 +454,19 @@ class Session {
         if (message == Message::chunk) {
             std::uint32_t group{}, offset{};
             std::string bytes;
-            if (!(data >> group >> offset >> bytes) || !data.endOfPacket() || group >= incoming.groups.size() ||
-                bytes.empty() || bytes.size() > chunkSize || offset > incoming.groups[group].size() ||
-                bytes.size() > incoming.groups[group].size() - offset) return false;
-            incoming.groups[group].replace(offset, bytes.size(), bytes);
+            bool compressed{};
+            if (!(data >> group >> offset >> compressed >> bytes) || !data.endOfPacket() ||
+                group >= incoming.groups.size() || bytes.empty() || bytes.size() > chunkSize ||
+                offset % chunkSize || offset >= incoming.groups[group].size()) return false;
+            auto& target = incoming.groups[group];
+            const auto length = std::min(chunkSize,target.size()-offset);
+            if (compressed) {
+                const int decoded = LZ4_decompress_safe(bytes.data(),target.data()+offset,int(bytes.size()),int(length));
+                if (decoded != int(length)) return false;
+            } else {
+                if (bytes.size() != length) return false;
+                target.replace(offset,length,bytes);
+            }
             return true;
         }
         if (message == Message::commit && !incoming.groups.empty() && data.endOfPacket()) {
@@ -461,14 +500,16 @@ class Session {
             const auto group = peer.group;
             if (peer.chunk >= snapshot.chunks[group].size()) { ++peer.group; peer.chunk = 0; continue; }
             const auto chunk = peer.chunk;
+            const auto& block = snapshot.chunks[group][chunk];
             const bool unchanged = !(peer.transferringRepairs & (std::uint32_t{1}<<group)) &&
                 peer.base && group < peer.base->chunks.size() &&
-                chunk < peer.base->chunks[group].size() && peer.base->chunks[group][chunk] == snapshot.chunks[group][chunk];
+                chunk < peer.base->chunks[group].size() && peer.base->chunks[group][chunk].hash == block.hash;
             if (!unchanged) {
                 if (budget++ == 3) return;
                 const auto offset = chunk * chunkSize;
                 sf::Packet data;
-                data << std::uint32_t(group) << std::uint32_t(offset) << snapshot.data.groups[group].substr(offset, chunkSize);
+                data << std::uint32_t(group) << std::uint32_t(offset) << !block.compressed.empty()
+                     << (block.compressed.empty() ? snapshot.data.groups[group].substr(offset,chunkSize) : block.compressed);
                 if (!peer.connection.send(Message::chunk, data)) return;
             }
             ++peer.chunk;
@@ -532,6 +573,7 @@ public:
     std::deque<ReceivedCommand> commands;
     std::string status;
     std::optional<Resume> resume;
+    bool removedFromLobby{};
 
     explicit Session(std::string build,unsigned short scanPort=discoveryPort)
         : version(std::move(build)), lanDiscoveryPort(scanPort) {
@@ -575,6 +617,7 @@ public:
         status.clear();
         noticeUntil={};
         resume.reset();
+        removedFromLobby=false;
         localCountry = -1;
         token = revision = lobbyId = 0;
         hosting = searching = welcomed = dirty = snapshotReady = false;
@@ -652,23 +695,97 @@ public:
         dirty = true;
         return true;
     }
-    void replaceWithBot(int country) {
-        if (!hosting || lobby.started) return;
+    bool replaceWithBot(int country) {
+        if (!hosting || lobby.started) return false;
         const auto found = std::ranges::find(seats, country, &Seat::country);
-        if (found == seats.end() || found->token == 1) return;
-        std::erase_if(peers, [&](const auto& peer) { return peer->token == found->token; });
+        if (found == seats.end() || found->token == 1) return false;
+        const auto name=found->name;
+        for (auto& peer:peers) if (peer->token==found->token) {
+            peer->token=0;
+            reject(*peer,"Хост удалил вас из лобби",Message::removed);
+        }
         seats.erase(found);
+        lobby.disabledBots[country]=false;
         fillPlayers(lobby);
         dirty = true;
+        announce(name+" удалён из лобби");
+        return true;
     }
+
+    bool removeBot(int country) {
+        if (!hosting || lobby.started || country < 0 || country >= lobby.count ||
+            !lobby.players[country].empty()) return false;
+        if (lobby.loaded) {
+            if (lobby.capitals[country]<0 || lobby.disabledBots[country]) return false;
+            lobby.disabledBots[country]=true;
+        } else {
+            for (int i=country;i+1<lobby.count;++i) {
+                lobby.slots[i]=lobby.slots[i+1];
+                lobby.levels[i]=lobby.levels[i+1];
+                lobby.teams[i]=lobby.teams[i+1];
+                lobby.names[i][0]=std::move(lobby.names[i+1][0]);
+                lobby.names[i][1]=std::move(lobby.names[i+1][1]);
+            }
+            --lobby.count;
+            lobby.names[lobby.count][0].clear();
+            lobby.names[lobby.count][1].clear();
+            for (auto& row:seats) if (row.country>country) --row.country;
+            fillPlayers(lobby);
+        }
+        dirty=true;
+        return true;
+    }
+
+    int availableBotSlot(int spawnCount,int selected=-1) const {
+        if (!hosting || lobby.started) return -1;
+        if (lobby.loaded) {
+            const auto disabled=[&](int country) {
+                return country>=0 && country<lobby.count && lobby.capitals[country]>=0 &&
+                    lobby.players[country].empty() && lobby.disabledBots[country];
+            };
+            if (disabled(selected)) return selected;
+            for (int country=0;country<lobby.count;++country)
+                if (disabled(country)) return country;
+            return -1;
+        }
+        spawnCount=std::min(spawnCount,maxCountries);
+        if (lobby.count>=spawnCount) return -1;
+        const auto occupied=std::span(lobby.slots).first(lobby.count);
+        for (int slot=0;slot<spawnCount;++slot)
+            if (std::ranges::find(occupied,slot)==occupied.end()) return slot;
+        return -1;
+    }
+
+    int addBot(int spawnCount,int selected=-1) {
+        const int slot=availableBotSlot(spawnCount,selected);
+        if (slot<0) return -1;
+        if (lobby.loaded) {
+            lobby.disabledBots[slot]=false;
+            dirty=true;
+            return slot;
+        }
+        const int country=lobby.count++;
+        lobby.slots[country]=slot;
+        lobby.levels[country]=-1;
+        lobby.teams[country]=0;
+        lobby.capitals[country]=-1;
+        lobby.names[country][0].clear();
+        lobby.names[country][1].clear();
+        lobby.disabledBots[country]=false;
+        fillPlayers(lobby);
+        dirty=true;
+        return country;
+    }
+
     bool hasRemotePlayers() const { return std::ranges::any_of(peers, [](const auto& peer) { return peer->token != 0; }); }
+    bool canPublish() const { return hosting && !staging.valid(); }
 
     void publish(std::vector<std::string> groups) {
-        if (!hosting || staging.valid() || groups.empty() || groups.size() > maxGroups) return;
+        if (!canPublish() || groups.empty() || groups.size() > maxGroups) return;
         std::size_t total{};
         for (const auto& group : groups) if ((total += group.size()) > maxWorldSize) return;
-        staging = std::async(std::launch::async,[snapshot=Snapshot{++revision,std::move(groups)}]() mutable {
-            return std::make_shared<const PublishedSnapshot>(std::move(snapshot));
+        staging = std::async(std::launch::async,[snapshot=Snapshot{++revision,std::move(groups)},previous=latest]() mutable {
+            return std::make_shared<const PublishedSnapshot>(std::move(snapshot),previous.get());
         });
     }
     std::shared_ptr<const Snapshot> takeSnapshot() { return std::exchange(snapshotReady,false) ? received : nullptr; }

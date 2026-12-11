@@ -5,7 +5,9 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
+#include <unordered_map>
 
 namespace hoi5 {
 enum class ResearchGroup { industry, military, science };
@@ -130,8 +132,13 @@ inline const std::vector<ResearchTechnology>& researchCatalog() {
     return catalog;
 }
 inline const ResearchTechnology* researchTechnology(const std::string& id) {
-    for(const auto& t:researchCatalog())if(t.id==id)return &t;
-    return nullptr;
+    static const auto index=[] {
+        std::unordered_map<std::string_view,const ResearchTechnology*> result;
+        for(const auto& technology:researchCatalog())result.emplace(technology.id,&technology);
+        return result;
+    }();
+    const auto found=index.find(id);
+    return found==index.end()?nullptr:found->second;
 }
 struct ResearchSlot { std::string technology; double hours{}; bool fundingPaused{}; };
 struct ResearchState {

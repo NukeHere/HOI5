@@ -130,6 +130,10 @@ inline int checkResearchIntegration(const std::filesystem::path& output,bool ui=
     check(world.untaggedMarketStock(0,"tank")==10.,"Generic market could sell tagged stock");
     check(world.listVehicleOffer(0,original,3,20000.),"Could not list the original model");
     const auto buyerFunds=world.profiles[1].budget;
+    check(world.listVehicleOffer(0,modern,2,20000.),"Could not list the advanced model");
+    check(!world.buyVehicleOffer(1,0,modern,1) && world.profiles[1].budget==buyerFunds,
+        "An exact-model order bypassed research");
+    check(world.listVehicleOffer(0,modern,0,0.),"Could not remove the test offer");
     check(!world.buyVehicleOffer(1,0,original,4) && world.profiles[1].budget==buyerFunds,
         "An oversized order changed the budget");
     check(world.buyVehicleOffer(1,0,original,2),"Could not purchase a specific model");

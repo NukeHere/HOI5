@@ -58,6 +58,26 @@ inline int checkStrategicAIWorld() {
     check(unearned.wins==0,"another country's conquest must not award a free victory");
     world.strategyCampaign.achievementsEnabled=false;world.awardStrategicAchievement(24);
     check(world.strategyCampaign.achievements.empty(),"developer country switching must disable awards");
+
+    auto survival=generateWorld(30,4,918273,3);
+    survival.startBots(918273);
+    survival.ensureStrategicBrains();
+    survival.botHours=168;
+    survival.diplomacy.day=7;
+    survival.diplomacy.relation(1,2).war=true;
+    survival.profiles[1].budget=-8e6;
+    auto& survivor=survival.supplyBots.front();
+    survival.updateStrategicBrain(survivor);
+    const auto& survivalBrain=survival.strategyCampaign.brains[1];
+    check(survivalBrain.plan.kind==hoi5::StrategicKind::recovery,"A bankrupt country at war did not prioritize survival");
+    check(survival.incomingOffer(1,2,hoi5::ForeignAction::peace),"Recovery did not seek peace");
+    check(survival.botAtWar(1),"Sending a peace offer ended the war before the enemy answered");
+    check(survival.botEmergencySupport(survivor) && survival.profiles[1].budget>=5e6 &&
+          survivalBrain.emergencyKindCounts[1]==1,"Impossible relief did not restore a documented budget runway");
+    survival.tiles[survival.capitals[1]].owner=2;
+    check(survival.botCapitalThreatened(1) && !survival.botEmergencySupport(survivor),
+          "A lost capital was accepted as an emergency deployment site");
+    std::cout<<"Survival: bankruptcy prioritized recovery, sought peace and restored cash; lost capital blocked deployment\n";
     std::cout<<"Strategic plans, directed aid memory, cooperation legality, player answers, paid intelligence and causal achievement checks passed\n";
     return 0;
 }

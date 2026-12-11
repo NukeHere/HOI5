@@ -3,7 +3,17 @@
 #include <map>
 #include <span>
 namespace hoi5::visual {
-struct FlightInput {std::uint64_t id{};Point from,to;double start{},duration{};int circles=-1;bool helicopter=false;};
+enum class FlightManeuver { normal,strafing,hover,intercept };
+struct FlightInput {
+    std::uint64_t id{};
+    Point from,to;
+    double start{},duration{};
+    int circles=-1;
+    bool helicopter=false;
+    std::array<unsigned char,3> paint{255,255,255};
+    bool falling=false;
+    FlightManeuver maneuver=FlightManeuver::normal;
+};
 struct FlightPose {Point position,forward;bool visible{};};
 struct FlightRoute {
     Point forward,side,center,entry,exit;
@@ -27,8 +37,66 @@ inline FlightRoute flightRoute(const FlightInput& flight){
     }
     route.duration=std::max(std::max(flight.duration,.001),route.length/(flight.helicopter?38.:64.));return route;
 }
-inline double flightVisualDuration(const FlightInput& flight){return flightRoute(flight).duration;}
+inline double flightVisualDuration(const FlightInput& flight){return flight.falling || flight.maneuver!=FlightManeuver::normal?flight.duration:flightRoute(flight).duration;}
 inline FlightPose flightPose(const FlightInput& flight,double seconds){
+    if(flight.falling) {
+        const double t=(seconds-flight.start)/std::max(.001,flight.duration);
+        if(t<0. || t>=1.)return {};
+        const double side=(flight.id&1)?1.:-1.,drift=flight.helicopter?10.:22.;
+        const Point position{flight.to.x+side*drift*(t-1.),flight.to.y+32.*(1-t*t)};
+        const double length=std::hypot(drift,64.*t);
+        return {position,{side*drift/length,-64.*t/length},true};
+    }
+    if(flight.maneuver!=FlightManeuver::normal) {
+        const double t=(seconds-flight.start)/std::max(.001,flight.duration);
+        if(t<0. || t>=1.)return {};
+        const double dx=flight.to.x-flight.from.x,dy=flight.to.y-flight.from.y;
+        const double length=std::max(.001,std::hypot(dx,dy));
+        const Point forward=length<=.001?Point{1,0}:Point{dx/length,dy/length};
+        const Point side{-forward.y,forward.x};
+        const auto interpolate=[](Point a,Point b,double f) {
+            return Point{std::lerp(a.x,b.x,f),std::lerp(a.y,b.y,f)};
+        };
+        if(flight.maneuver==FlightManeuver::intercept) {
+            const Point launch{flight.to.x-forward.x*36,flight.to.y-forward.y*36};
+            const Point approach{std::lerp(flight.from.x,launch.x,.55)+side.x*18,
+                std::lerp(flight.from.y,launch.y,.55)+side.y*18};
+            const double p=std::min(t/.62,1.);
+            if(t<=.62) {
+                const auto a=interpolate(flight.from,approach,p),b=interpolate(approach,launch,p);
+                const double aiming=std::clamp((t-.34)/.24,0.,1.);
+                const auto heading=interpolate({b.x-a.x,b.y-a.y},{forward.x*length,forward.y*length},aiming);
+                const double speed=std::max(.001,std::hypot(heading.x,heading.y));
+                return {interpolate(a,b,p),{heading.x/speed,heading.y/speed},true};
+            }
+            const double q=(t-.62)/.38;
+            return {{launch.x+forward.x*q*56+side.x*q*q*38,launch.y+forward.y*q*56+side.y*q*q*38},
+                {forward.x+side.x*q,forward.y+side.y*q},true};
+        }
+        const bool hover=flight.maneuver==FlightManeuver::hover;
+        const double sweep=hover?43.:24.;
+        constexpr double altitude=8.;
+        const Point entry{flight.to.x-forward.x*sweep,flight.to.y-forward.y*sweep+altitude};
+        const Point exit=hover?entry:Point{flight.to.x+forward.x*sweep,flight.to.y+forward.y*sweep+altitude};
+        if(t<.34) {
+            double progress=t/.34;
+            if(hover)progress=1.-(1.-progress)*(1.-progress);
+            return {interpolate(flight.from,entry,progress),forward,true};
+        }
+        if(t<=.78)return {interpolate(entry,exit,(t-.34)/.44),forward,true};
+        const double q=(t-.78)/.22;
+        if(hover) {
+            // Withdraw on the approach side after the last missile arrives.
+            const double travel=q*q;
+            const double heading=2.15*q*q*(3.-2.*q);
+            return {{exit.x+(-forward.x*34.+side.x*36.)*travel,
+                     exit.y+(-forward.y*34.+side.y*36.)*travel},
+                    {forward.x*std::cos(heading)+side.x*std::sin(heading),
+                     forward.y*std::cos(heading)+side.y*std::sin(heading)},true};
+        }
+        const Point departure{exit.x+forward.x*43+side.x*22,exit.y+forward.y*43+side.y*22};
+        return {interpolate(exit,departure,q),forward,true};
+    }
     const auto route=flightRoute(flight);const double t=(seconds-flight.start)/route.duration;
     if(t<0||t>=1)return {};
     const double distance=t*route.length;
@@ -41,6 +109,10 @@ inline FlightPose flightPose(const FlightInput& flight,double seconds){
     const double f=(distance-route.tangent-route.radius*route.arc)/route.tangent;
     return {{route.exit.x+(flight.from.x-route.exit.x)*f,route.exit.y+(flight.from.y-route.exit.y)*f},{(flight.from.x-route.exit.x)/route.tangent,(flight.from.y-route.exit.y)/route.tangent},true};
 }
+inline Point helicopterHardpoint(const FlightPose& pose,int shot) {
+    const double side=shot%2?-6.5:6.5;
+    return {pose.position.x-pose.forward.y*side,pose.position.y+pose.forward.x*side};
+}
 class FlightHistory {
 public:
     static constexpr double interval=.05;
@@ -51,12 +123,12 @@ public:
         if(seconds<previous)records.clear();previous=seconds;
         for(const auto& flight:flights){
             if(flight.duration<=0||seconds<flight.start||seconds>flight.start+flightVisualDuration(flight)+TrailHistory::lifetime)continue;
-            if(!records.contains(flight.id)){
+            if(!flight.falling && !records.contains(flight.id)){
                 const auto target=hexAt(flight.to),origin=hexAt(flight.from);int arriving=0,departing=0;
-                for(const auto& [id,record]:records)if(record.flight.helicopter==flight.helicopter){arriving+=hexAt(record.flight.to)==target;departing+=hexAt(record.flight.from)==origin;}
+                for(const auto& [id,record]:records)if(!record.flight.falling&&record.flight.helicopter==flight.helicopter){arriving+=hexAt(record.flight.to)==target;departing+=hexAt(record.flight.from)==origin;}
                 // Representative visuals only; all gameplay aircraft/missions
-                // remain in the simulation. Two planes and one helicopter per target.
-                if(arriving>=(flight.helicopter?1:2)||departing>=(flight.helicopter?1:4))continue;
+                // remain in the simulation. Three planes and two helicopters per target.
+                if(arriving>=(flight.helicopter?2:3)||departing>=(flight.helicopter?2:5))continue;
             }
             auto [entry,inserted]=records.try_emplace(flight.id);if(inserted){entry->second.flight=flight;entry->second.last=static_cast<long long>(std::ceil(flight.start/interval))-1;}
         }
@@ -67,7 +139,7 @@ public:
             if(seconds>flight.start+duration+TrailHistory::lifetime){it=records.erase(it);continue;}
             const auto target=static_cast<long long>(std::floor(std::min(seconds,flight.start+duration)/interval));
             const auto first=std::max({record.last+1,static_cast<long long>(std::ceil(flight.start/interval)),target-static_cast<long long>(std::ceil(TrailHistory::lifetime/interval))});
-            for(auto sample=first;!flight.helicopter&&sample<=target;++sample){
+            for(auto sample=first;!flight.falling&&!flight.helicopter&&sample<=target;++sample){
                 const double birth=sample*interval;const auto pose=flightPose(flight,birth);if(!pose.visible)continue;
                 for(int engine=0;engine<2;++engine){
                     const double offset=(engine*2-1)*3.;

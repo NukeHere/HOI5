@@ -1,6 +1,25 @@
 #pragma once
 inline int checkAIFinance() {
     const auto require=[](bool condition,const char* why){if(!condition)throw std::runtime_error(why);};
+    {
+        auto exports=generateWorld(20,3,918273,1);exports.startBots(918273);auto& seller=exports.supplyBots.front();
+        exports.diplomacy.countries[seller.owner].externalAccess=false;
+        exports.stockpiles[seller.owner]["gold"]=1e6;exports.stockpiles[seller.owner]["food"]=200000.;
+        hoi5::VehicleRecipe tagged;tagged.id=exports.vehicleModels.nextId++;tagged.design.kind=hoi5::VehicleKind::tank;
+        exports.vehicleModels.recipes.push_back(tagged);exports.vehicleCountries[seller.owner].stock.models[tagged.id]=1e6;
+        exports.stockpiles[seller.owner]["tank"]=1e6;
+        exports.profiles[0].budget=1e9;exports.market.contracts={{0,"food",true,5000.},{0,"tank",true,5000.}};
+        seller.tasks.clear();seller.importTargets.clear();
+        exports.planBotExports(seller,{{"food",10000.}},{{"food",1000.}},{});
+        require(hoi5::value(seller.exportTargets,"gold")==0.,"Gold without buyers displaced real exports");
+        require(hoi5::value(seller.exportTargets,"tank")==0.,"Tagged custom models became undeliverable generic tank exports");
+        require(hoi5::value(seller.exportTargets,"food")>0 && hoi5::value(seller.exportTargets,"food")<=5000.,"Country food order did not create an export opportunity");
+        exports.botLedger={};exports.botLedger.sample(seller.owner,0.);
+        exports.botLedger.advance(seller.owner,168.);exports.botHours=168;
+        seller.recurringImportCost=1000.;seller.sustainableExportIncome=0.;seller.tradeBalance=-1e9;
+        exports.botLedger.record(seller.owner,hoi5::FlowKind::import,"tank",10000.);
+        require(exports.botRecurringTrade(seller)==-1000.,"One-time equipment purchase became perpetual import upkeep");
+    }
     auto test=generateWorld(20,3,918273,1);test.startBots(918273);
     auto& bot=test.supplyBots.front();const int owner=bot.owner;
     test.treasury[owner]={};test.treasury[owner].population=1e7;
@@ -45,6 +64,35 @@ inline int checkAIFinance() {
     reform.taxReady.fill(0);recovering.nextFiscalReview=0;recovery.diplomacy.relation(country,0).war=true;
     recovery.reviewBotStandingCosts(recovering);
     require(reform.taxes[1]==2 && reform.capital==0. && recovering.demobilizedDivisions==0,"Wartime fiscal reform was blocked or wrongly demobilized the army");
+    {
+        auto insolvent=generateWorld(30,3,146591,1);insolvent.startBots(146591);
+        auto& country=insolvent.supplyBots.front();
+        const int id=country.owner;
+        auto& policy=insolvent.diplomacy.countries[id];
+        policy.food=policy.goods=.05;policy.unrest=.85;policy.support=.20;policy.crisisDays=300;
+        policy.taxes={2,2,2};policy.capital=20.;
+        insolvent.profiles[id].budget=-24e6;
+        insolvent.treasury[id].population=1e6;
+        insolvent.treasury[id].companies=3e5;
+        insolvent.treasury[id].government=2e6;
+        country.emergencyDebt=500000.;
+        const double opening=insolvent.profiles[id].budget-country.emergencyDebt;
+        insolvent.manageBotArrears(country);
+        require(insolvent.profiles[id].budget==0. && country.emergencyDebt==24.5e6 &&
+            insolvent.profiles[id].budget-country.emergencyDebt==opening,"Restructuring erased arrears or created net wealth");
+        require(insolvent.taxedTreasury(id).government<2e6 && insolvent.botFiscalEnvelope(id).discretionary==0.,
+            "Insolvent bot retained fully funded administration and discretionary spending");
+        insolvent.reviewBotStandingCosts(country);
+        require(policy.taxes[0]==1,"A population tax lock prevented relief during prolonged hardship");
+        insolvent.profiles[id].budget=500000.;
+        insolvent.stockpiles[id].clear();
+        insolvent.market.contracts.clear();
+        insolvent.executeWeeklyMarket(0);
+        require(hoi5::value(insolvent.stockpiles[id],"food")>0. &&
+            hoi5::value(insolvent.stockpiles[id],"consumer_goods")>0.,
+            "An insolvent bot with operating cash failed to buy household supplies");
+        require(country.emergencyDebt==24.5e6,"Household imports changed previous arrears");
+    }
     auto campaign=generateWorld(20,3,146591,1);campaign.startBots(146591);
     for(int hour=6;hour<=48;hour+=6)campaign.advance(6,nullptr,hour==48?std::optional{1}:std::nullopt);
     for(int country=0;country<int(campaign.profiles.size());++country) {

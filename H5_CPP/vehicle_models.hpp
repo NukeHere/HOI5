@@ -97,7 +97,7 @@ inline std::string vehicleDesignError(const VehicleDesign& d,const ResearchState
     return {};
 }
 inline VehicleRecipe makeVehicleRecipe(int id,int parent,std::string name,const VehicleDesign& d,
-                                       const ResearchState& research,bool legacyCosts=false,bool legacyChassis=false) {
+                                       const ResearchState& research,bool legacyCosts=false,bool legacyChassis=false,bool legacyMaterials=false) {
     const auto error=vehicleDesignError(d,research);
     if(!error.empty())throw std::invalid_argument(error);
     if(id<=0 || name.empty() || name.size()>160)throw std::invalid_argument("Недопустимое имя модели");
@@ -115,6 +115,12 @@ inline VehicleRecipe makeVehicleRecipe(int id,int parent,std::string name,const 
         if(d.roof==2 && d.topAttack)result.resources["high_speed_electronics"]=2.*size;
         result.money=size*125000.+engines*35000.*d.engine+9000.*(d.roof+d.armor+d.atgm);
         result.work=size*(10.+d.chassis+d.armor+d.roof+d.atgm)+4.*engines*d.engine;
+        if(!legacyMaterials) {
+            result.resources["bauxite"]+=size*(8.+3.*d.chassis);
+            result.resources["nickel"]+=engines*d.engine*1.5;
+            result.resources["alloying_additives"]+=engines*d.engine*2.;
+            if(d.chassis>1)result.resources["graphite"]+=size*2.*(d.chassis-1);
+        }
         return result;
     }
     const double size=d.kind==VehicleKind::tank?1.:d.kind==VehicleKind::ifv?.6:d.kind==VehicleKind::airborne?.4:.45;
@@ -165,6 +171,17 @@ inline VehicleRecipe makeVehicleRecipe(int id,int parent,std::string name,const 
         if(d.chassis==3 || d.topAttack) {
             r.resources["high_speed_electronics"]+=size*(d.chassis==3?3.:0.)+(d.topAttack?2.:0.);
             r.work+=1.2*size+(d.topAttack?.8:0.);
+        }
+    }
+    if(!legacyMaterials && !legacyCosts) {
+        if(d.armor>=2) {
+            r.resources["alloying_additives"]+=size*2.*(d.armor-1);
+            r.resources["nickel"]+=size*(d.armor-1);
+        }
+        if(d.roof>0) {
+            r.resources["bauxite"]+=size*2.*d.roof;
+            r.resources["zinc"]+=size*.5*d.roof;
+            r.resources["composite_materials"]+=size*d.roof;
         }
     }
     return r;

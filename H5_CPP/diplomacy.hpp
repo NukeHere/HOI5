@@ -78,6 +78,14 @@ struct CountryPolitics {
     std::array<double,2> delivered{}, needed{};
     double crisisDays = 0, unrest = 0, territorialLoss = 0, repression = 0;
     int protestPending = 0, protestDay = 0, protestCooldown = 0, reliefDays = 0;
+    struct CapitalFlow {
+        double support,legitimacy,war;
+        double daily() const { return support+legitimacy+war; }
+    };
+    CapitalFlow capitalFlow(bool atWar) const {
+        constexpr double rate=.50/1.22;
+        return {support*rate,legitimacy*rate,atWar?-.40:0.};
+    }
     double hardship(bool war) const {
         return std::clamp(.75*std::clamp(1.-std::min(food,goods),0.,1.)+.10*std::max(0,taxes[0])+
             (war ? .10*(1-warSupport)+.25*territorialLoss : 0.)+.20*repression,0.,1.);
@@ -306,7 +314,8 @@ struct Diplomacy {
             [](double hours) { return hours != 0.; });
     }
 
-    std::vector<std::pair<int,int>> fundPrograms(int hours,std::vector<StartingProfile>& profiles) {
+    std::vector<std::pair<int,int>> fundPrograms(int hours,std::vector<StartingProfile>& profiles,
+                                                const std::function<bool(int)>& suspended = {}) {
         std::vector<std::pair<int,int>> expired;
         for (std::size_t i = 0; i < countries.size(); ++i) {
             auto& state = countries[i];
@@ -318,7 +327,7 @@ struct Diplomacy {
                 required += active[g]*monthlySupportCost/720.;
             }
             if (required <= 0) continue;
-            const double paid = std::min(required,std::max(0.,profiles[i].budget));
+            const double paid = suspended && suspended(int(i))?0.:std::min(required,std::max(0.,profiles[i].budget));
             profiles[i].budget -= paid;
             const double ratio = paid/required;
             for (std::size_t g = 0; g < active.size(); ++g) {
@@ -581,7 +590,8 @@ struct Diplomacy {
 
     void advance(int currentDay,std::vector<StartingProfile>& profiles,
                  const std::function<void(const ForeignOffer&,bool)>& onResponse = {},
-                 const std::function<bool(const ForeignOffer&,bool)>& decide = {}) {
+                 const std::function<bool(const ForeignOffer&,bool)>& decide = {},
+                 const std::function<bool(int)>& manualResponse = {}) {
         using A = ForeignAction;
         if (currentDay <= day) return;
         day = currentDay;
@@ -611,7 +621,7 @@ struct Diplomacy {
             const double recovery = std::clamp((.5-state.warSupport)/180,-.0002,.0002);
             state.warSupport = std::clamp(state.warSupport+(war ? -.0002 : recovery),0.,1.);
             if (!war && state.reputation < .5) state.reputation = std::min(.5,state.reputation+.00005);
-            state.capital = std::clamp(state.capital+.05*(state.support+state.legitimacy)/1.22-(war ? .04 : 0.),0.,100.);
+            state.capital = std::clamp(state.capital+state.capitalFlow(war).daily(),0.,100.);
             state.advanceFactions(war,profiles[i].budget);
             state.advanceCrisis(war);
             state.stability = approach(state.stability,.72+.70*supportGap-.35*shortage-.35*state.unrest-.15*state.territorialLoss,90);
@@ -630,7 +640,7 @@ struct Diplomacy {
             return true;
         });
         std::erase_if(offers,[&](const ForeignOffer& offer) {
-            if (offer.due > day || offer.target == 0) return false;
+            if (offer.due > day || (manualResponse ? manualResponse(offer.target) : offer.target==0)) return false;
             auto& r = relation(offer.actor,offer.target);
             const int target = offer.target;
             const double threshold = (offer.action == A::alliance ? 30 : offer.action == A::transit ? 0 : -10)

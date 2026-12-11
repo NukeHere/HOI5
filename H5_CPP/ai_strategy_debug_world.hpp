@@ -49,6 +49,7 @@
             const auto& brain=strategyCampaign.brains[viewer];
             add("ВЫБРАННЫЙ БОТ: "+name(viewer)+" — все действующие стратегии",2);
             add("Следующий пересмотр ИИ: "+std::to_string(brain.nextReview)+" ч; казна: "+number(profiles[viewer].budget)+"; поддержка: "+number(diplomacy.countries[viewer].support*100.)+"%");
+            for(const auto& reason:botWarReasonLines(viewer))add(reason);
             if(brain.plan.active())planRows(brain.plan,"Основная",true);
             for(const auto& plan:brain.supportingPlans)if(plan.active())planRows(plan,"Вспомогательная",true);
             if(!brain.plan.active())planRows(brain.plan,"Последняя основная",true);
@@ -59,6 +60,7 @@
         add("ОТНОШЕНИЯ И СТРАТЕГИИ К СТРАНЕ: "+name(viewer),2);
         for(int owner=0;owner<int(strategyCampaign.brains.size());++owner) {
             if(owner==viewer)continue;
+            for(const auto& reason:botWarReasonLines(owner))add(name(owner)+": "+reason);
             const auto& brain=strategyCampaign.brains[owner];
             add(name(owner)+" → "+name(viewer)+(diplomacy.hostile(owner,viewer)?" · ВОЙНА":diplomacy.allied(owner,viewer)?" · СОЮЗ":" · мир"),2);
             const auto& relation=diplomacy.relation(owner,viewer);
